@@ -39,14 +39,14 @@ dev/run dev/test-sway.sh     # headless end-to-end test, needs the release build
 | Compositor | ext | wlr | portal |
 |---|---|---|---|
 | Sway 1.11 (headless, software rendering) | yes | yes | yes (xdpw 0.8.1, one screen) |
-| niri 26.04 (NVIDIA, 4 screens) | not exposed | yes | not tested |
+| niri 26.04 (NVIDIA, 4 screens) | not exposed | yes | **fails**: niri only offers DMA-BUF |
 | GNOME, KDE Plasma, Hyprland, COSMIC | not tested | not tested | not tested |
 
 The Sway test covers all eight output transforms on each backend. Scaling, hotplug and powered-off screens are covered for `ext` and `wlr` only.
 
 ## Known limits
 
-- Portal streams need shared-memory buffers; a compositor offering only DMA-BUF will fail.
+- Portal streams need shared-memory buffers; a compositor offering only DMA-BUF (niri 26.04) fails.
 - If the user ends sharing, the portal backend reports errors but does not reconnect.
 - Screens added after a portal session starts are not picked up.
 - Portal streams are named by logical position; ambiguous ones become `stream-N`.

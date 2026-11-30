@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
 use pipewire as pw;
@@ -219,6 +219,10 @@ impl Drop for PortalBackend {
     }
 }
 
+fn is_pending(shot: &Shot) -> bool {
+    matches!(&shot.result, Err(e) if !e.is::<StreamStopped>())
+}
+
 impl Backend for PortalBackend {
     fn name(&self) -> &'static str {
         "portal"
@@ -229,7 +233,7 @@ impl Backend for PortalBackend {
         if !self.warmed_up {
             let mut waited = Duration::ZERO;
             let step = Duration::from_millis(50);
-            while shots.iter().any(|s| s.result.is_err()) && waited < FIRST_FRAME_TIMEOUT {
+            while shots.iter().any(is_pending) && waited < FIRST_FRAME_TIMEOUT {
                 std::thread::sleep(step);
                 waited += step;
                 shots = self.sample()?;
@@ -240,6 +244,22 @@ impl Backend for PortalBackend {
         Ok(shots)
     }
 }
+
+/// The stream will not deliver anything more, so waiting is pointless.
+#[derive(Debug)]
+struct StreamStopped(String);
+
+impl std::fmt::Display for StreamStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stream stopped: {}", self.0)?;
+        if self.0.contains("no more input formats") {
+            write!(f, " (no common format: this compositor may only offer DMA-BUF, which is not supported yet)")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for StreamStopped {}
 
 /// State of one stream, only touched on the PipeWire thread.
 struct Slot {
@@ -253,7 +273,7 @@ struct Slot {
 impl Slot {
     fn image(&self) -> Result<RgbImage> {
         if let Some(problem) = &*self.problem.borrow() {
-            bail!("stream stopped: {problem}");
+            return Err(StreamStopped(problem.clone()).into());
         }
         let info = self
             .format
