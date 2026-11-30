@@ -1,0 +1,601 @@
+//! xdg-desktop-portal ScreenCast + PipeWire.
+//!
+//! The stream keeps running between screenshots. The newest buffer is held
+//! back without copying and only converted when a screenshot is requested;
+//! on a still screen the compositor sends nothing, so the held buffer stays
+//! current.
+
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::{PersistMode, Session};
+use pipewire as pw;
+use pw::spa;
+use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
+use spa::param::video::{VideoFormat, VideoInfoRaw};
+use spa::param::ParamType;
+use spa::pod::{self, ChoiceValue, Pod, Property, PropertyFlags, Value};
+use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Rectangle, SpaTypes};
+
+use super::pixels::{to_upright_rgb, PixelFormat, RawImage, RgbImage, Transform};
+use super::{wayland, Backend, Shot};
+
+/// Covers the time the user needs to answer the consent dialog.
+const CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct StreamSpec {
+    node: u32,
+    output: String,
+}
+
+enum Command {
+    Sample(mpsc::Sender<Vec<Shot>>),
+    Quit,
+}
+
+pub struct PortalBackend {
+    commands: pw::channel::Sender<Command>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    warmed_up: bool,
+    // Dropping the session's connection ends the cast.
+    _session: Session<Screencast>,
+    _proxy: Screencast,
+    _runtime: tokio::runtime::Runtime,
+}
+
+fn token_path() -> Result<PathBuf> {
+    let base = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local/state")
+        }
+    };
+    Ok(base.join("wayrecall/portal-token"))
+}
+
+fn load_token() -> Option<String> {
+    let token = fs::read_to_string(token_path().ok()?).ok()?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+/// Tokens are single use: each start returns the next one.
+fn save_token(token: Option<&str>) -> Result<()> {
+    let path = token_path()?;
+    let Some(token) = token else {
+        let _ = fs::remove_file(path);
+        return Ok(());
+    };
+    let dir = path.parent().context("token path has no parent")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(token.as_bytes())?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+struct Cast {
+    proxy: Screencast,
+    session: Session<Screencast>,
+    fd: OwnedFd,
+    streams: Vec<(u32, Option<(i32, i32)>)>,
+}
+
+async fn start_cast() -> Result<Cast> {
+    let proxy = Screencast::new()
+        .await
+        .context("ScreenCast portal not available")?;
+    let session = proxy.create_session(Default::default()).await?;
+    let mut options = SelectSourcesOptions::default()
+        .set_multiple(true)
+        .set_sources(SourceType::MONITOR);
+    // Both properties only exist on newer portals.
+    if let Ok(modes) = proxy.available_cursor_modes().await {
+        if modes.contains(CursorMode::HIDDEN) {
+            options = options.set_cursor_mode(CursorMode::HIDDEN);
+        }
+    }
+    let token = load_token();
+    if proxy.version() >= 4 {
+        options = options
+            .set_persist_mode(PersistMode::ExplicitlyRevoked)
+            .set_restore_token(token.as_deref());
+    }
+    proxy.select_sources(&session, options).await?.response()?;
+    let response = proxy
+        .start(&session, None, Default::default())
+        .await?
+        .response()?;
+    if let Err(e) = save_token(response.restore_token()) {
+        eprintln!("could not store the portal token, consent will be asked again: {e:#}");
+    }
+    if response.restore_token().is_none() {
+        eprintln!("this portal gave no restore token: consent will be asked at every start");
+    }
+    let streams: Vec<_> = response
+        .streams()
+        .iter()
+        .map(|s| (s.pipe_wire_node_id(), s.position()))
+        .collect();
+    ensure!(!streams.is_empty(), "the portal returned no streams");
+    let fd = proxy
+        .open_pipe_wire_remote(&session, Default::default())
+        .await?;
+    Ok(Cast {
+        proxy,
+        session,
+        fd,
+        streams,
+    })
+}
+
+/// The portal does not give connector names, so match on logical position.
+fn name_streams(streams: &[(u32, Option<(i32, i32)>)]) -> Vec<StreamSpec> {
+    let outputs = wayland::probe().map(|g| g.outputs).unwrap_or_default();
+    streams
+        .iter()
+        .enumerate()
+        .map(|(i, (node, position))| {
+            let mut matches = outputs.iter().filter(|o| Some(o.position) == *position);
+            let output = match (matches.next(), matches.next()) {
+                (Some(o), None) => o.name.clone(),
+                _ => format!("stream-{i}"),
+            };
+            StreamSpec {
+                node: *node,
+                output,
+            }
+        })
+        .collect()
+}
+
+impl PortalBackend {
+    pub fn open() -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let cast = runtime
+            .block_on(async { tokio::time::timeout(CONSENT_TIMEOUT, start_cast()).await })
+            .context("no answer to the screen sharing dialog")??;
+        let specs = name_streams(&cast.streams);
+        let (commands, receiver) = pw::channel::channel();
+        let fd = cast.fd;
+        let (started, start_result) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("pipewire".into())
+            .spawn(move || {
+                if let Err(e) = pipewire_thread(fd, specs, receiver, &started) {
+                    let _ = started.send(Err(e));
+                }
+            })?;
+        start_result.recv().context("PipeWire thread died")??;
+        Ok(Self {
+            commands,
+            thread: Some(thread),
+            warmed_up: false,
+            _session: cast.session,
+            _proxy: cast.proxy,
+            _runtime: runtime,
+        })
+    }
+
+    fn sample(&self) -> Result<Vec<Shot>> {
+        let (tx, rx) = mpsc::channel();
+        self.commands
+            .send(Command::Sample(tx))
+            .map_err(|_| anyhow!("PipeWire thread is gone"))?;
+        rx.recv_timeout(SAMPLE_TIMEOUT)
+            .context("PipeWire thread did not answer")
+    }
+}
+
+impl Drop for PortalBackend {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Quit);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Backend for PortalBackend {
+    fn name(&self) -> &'static str {
+        "portal"
+    }
+
+    fn capture(&mut self, only: &[String]) -> Result<Vec<Shot>> {
+        let mut shots = self.sample()?;
+        if !self.warmed_up {
+            let mut waited = Duration::ZERO;
+            let step = Duration::from_millis(50);
+            while shots.iter().any(|s| s.result.is_err()) && waited < FIRST_FRAME_TIMEOUT {
+                std::thread::sleep(step);
+                waited += step;
+                shots = self.sample()?;
+            }
+            self.warmed_up = true;
+        }
+        shots.retain(|s| only.is_empty() || only.contains(&s.output));
+        Ok(shots)
+    }
+}
+
+/// State of one stream, only touched on the PipeWire thread.
+struct Slot {
+    output: String,
+    format: Cell<Option<VideoInfoRaw>>,
+    /// Newest buffer, dequeued and not yet given back. Null when none.
+    held: Cell<*mut pw::sys::pw_buffer>,
+    problem: RefCell<Option<String>>,
+}
+
+impl Slot {
+    fn image(&self) -> Result<RgbImage> {
+        if let Some(problem) = &*self.problem.borrow() {
+            bail!("stream stopped: {problem}");
+        }
+        let info = self
+            .format
+            .get()
+            .context("stream format not negotiated yet")?;
+        let held = self.held.get();
+        ensure!(!held.is_null(), "no frame received yet");
+        let format = pixel_format(info.format())
+            .with_context(|| format!("unsupported format {:?}", info.format()))?;
+        // SAFETY: the buffer is dequeued, so the producer does not write to
+        // it, and remove_buffer clears `held` before it is freed. MAP_BUFFERS
+        // keeps `data` mapped for maxsize bytes.
+        let (data, stride) = unsafe {
+            let d = &*(*(*held).buffer).datas;
+            let chunk = &*d.chunk;
+            ensure!(!d.data.is_null(), "buffer is not mapped (type {})", d.type_);
+            let offset = chunk.offset as usize;
+            let size = chunk.size as usize;
+            ensure!(
+                offset
+                    .checked_add(size)
+                    .is_some_and(|end| end <= d.maxsize as usize),
+                "chunk exceeds its buffer"
+            );
+            let data = std::slice::from_raw_parts(d.data.cast::<u8>().add(offset), size);
+            (data, chunk.stride)
+        };
+        let (width, height) = (info.size().width as usize, info.size().height as usize);
+        let stride = match stride {
+            0 => width * format.bytes_per_pixel(),
+            s => usize::try_from(s).context("negative stride")?,
+        };
+        // SAFETY: `held` is a dequeued buffer, see above.
+        let transform = unsafe { buffer_transform(held) };
+        to_upright_rgb(
+            &RawImage {
+                data,
+                width,
+                height,
+                stride,
+                format,
+            },
+            transform,
+        )
+    }
+}
+
+/// Rotation of the buffer. Some compositors (wlroots) send the panel's native
+/// orientation plus this metadata, others send upright pictures without it.
+///
+/// SAFETY: `buffer` must be a non-null buffer dequeued from a live stream.
+unsafe fn buffer_transform(buffer: *mut pw::sys::pw_buffer) -> Transform {
+    let b = &*(*buffer).buffer;
+    if b.metas.is_null() {
+        return Transform::Normal;
+    }
+    let metas = std::slice::from_raw_parts(b.metas, b.n_metas as usize);
+    let size = size_of::<spa::sys::spa_meta_videotransform>();
+    let Some(meta) = metas.iter().find(|m| {
+        m.type_ == spa::sys::SPA_META_VideoTransform && m.size as usize >= size && !m.data.is_null()
+    }) else {
+        return Transform::Normal;
+    };
+    let value = (*meta.data.cast::<spa::sys::spa_meta_videotransform>()).transform;
+    // Same numbering as wl_output.transform.
+    match value {
+        1 => Transform::R90,
+        2 => Transform::R180,
+        3 => Transform::R270,
+        4 => Transform::Flipped,
+        5 => Transform::Flipped90,
+        6 => Transform::Flipped180,
+        7 => Transform::Flipped270,
+        _ => Transform::Normal,
+    }
+}
+
+/// True when the buffer carries a picture (cursor-only updates do not).
+///
+/// SAFETY: `buffer` must be a non-null buffer dequeued from a live stream.
+unsafe fn has_picture(buffer: *mut pw::sys::pw_buffer) -> bool {
+    let b = &*(*buffer).buffer;
+    if b.n_datas == 0 {
+        return false;
+    }
+    let chunk = (*b.datas).chunk;
+    !chunk.is_null()
+        && (*chunk).size > 0
+        && (*chunk).flags & spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32 == 0
+}
+
+fn pixel_format(format: VideoFormat) -> Option<PixelFormat> {
+    Some(match format {
+        VideoFormat::BGRx | VideoFormat::BGRA => PixelFormat::Bgrx,
+        VideoFormat::RGBx | VideoFormat::RGBA => PixelFormat::Rgbx,
+        VideoFormat::RGB => PixelFormat::Rgb,
+        VideoFormat::BGR => PixelFormat::Bgr,
+        VideoFormat::xRGB_210LE => PixelFormat::Xrgb2101010,
+        VideoFormat::xBGR_210LE => PixelFormat::Xbgr2101010,
+        _ => return None,
+    })
+}
+
+fn serialize(object: pod::Object) -> Result<Vec<u8>> {
+    let cursor = std::io::Cursor::new(Vec::new());
+    let (cursor, _) = pod::serialize::PodSerializer::serialize(cursor, &Value::Object(object))
+        .map_err(|e| anyhow!("building PipeWire parameters: {e:?}"))?;
+    Ok(cursor.into_inner())
+}
+
+fn format_param() -> Result<Vec<u8>> {
+    // No modifier property: that keeps DMA-BUF out of the negotiation.
+    serialize(pod::object!(
+        SpaTypes::ObjectParamFormat,
+        ParamType::EnumFormat,
+        pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
+        pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
+        pod::property!(
+            FormatProperties::VideoFormat,
+            Choice,
+            Enum,
+            Id,
+            VideoFormat::BGRx,
+            VideoFormat::BGRx,
+            VideoFormat::BGRA,
+            VideoFormat::RGBx,
+            VideoFormat::RGBA,
+            VideoFormat::RGB,
+            VideoFormat::BGR,
+            VideoFormat::xRGB_210LE,
+            VideoFormat::xBGR_210LE,
+        ),
+        pod::property!(
+            FormatProperties::VideoSize,
+            Choice,
+            Range,
+            Rectangle,
+            Rectangle {
+                width: 1920,
+                height: 1080
+            },
+            Rectangle {
+                width: 1,
+                height: 1
+            },
+            Rectangle {
+                width: 16384,
+                height: 16384
+            }
+        ),
+        pod::property!(
+            FormatProperties::VideoFramerate,
+            Choice,
+            Range,
+            Fraction,
+            Fraction { num: 0, denom: 1 },
+            Fraction { num: 0, denom: 1 },
+            Fraction {
+                num: 1000,
+                denom: 1
+            }
+        ),
+        // A screenshot every few seconds does not need the full refresh rate.
+        pod::property!(
+            FormatProperties::VideoMaxFramerate,
+            Choice,
+            Range,
+            Fraction,
+            Fraction { num: 2, denom: 1 },
+            Fraction { num: 1, denom: 1 },
+            Fraction {
+                num: 1000,
+                denom: 1
+            }
+        ),
+    ))
+}
+
+fn buffers_param() -> Result<Vec<u8>> {
+    let int_choice = |key, choice| Property {
+        key,
+        flags: PropertyFlags::empty(),
+        value: Value::Choice(ChoiceValue::Int(Choice(ChoiceFlags::empty(), choice))),
+    };
+    let types = (1 << spa::sys::SPA_DATA_MemPtr) | (1 << spa::sys::SPA_DATA_MemFd);
+    serialize(pod::Object {
+        type_: SpaTypes::ObjectParamBuffers.as_raw(),
+        id: ParamType::Buffers.as_raw(),
+        properties: vec![
+            // One buffer is held back here, so the producer needs spares.
+            int_choice(
+                spa::sys::SPA_PARAM_BUFFERS_buffers,
+                ChoiceEnum::Range {
+                    default: 4,
+                    min: 2,
+                    max: 8,
+                },
+            ),
+            int_choice(
+                spa::sys::SPA_PARAM_BUFFERS_dataType,
+                ChoiceEnum::Flags {
+                    default: types,
+                    flags: vec![],
+                },
+            ),
+        ],
+    })
+}
+
+fn transform_meta_param() -> Result<Vec<u8>> {
+    let property = |key, value| Property {
+        key,
+        flags: PropertyFlags::empty(),
+        value,
+    };
+    let size = size_of::<spa::sys::spa_meta_videotransform>() as i32;
+    serialize(pod::Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: ParamType::Meta.as_raw(),
+        properties: vec![
+            property(
+                spa::sys::SPA_PARAM_META_type,
+                Value::Id(spa::utils::Id(spa::sys::SPA_META_VideoTransform)),
+            ),
+            property(spa::sys::SPA_PARAM_META_size, Value::Int(size)),
+        ],
+    })
+}
+
+fn pod(bytes: &[u8]) -> Result<&Pod> {
+    Pod::from_bytes(bytes).context("malformed PipeWire parameter")
+}
+
+fn pipewire_thread(
+    fd: OwnedFd,
+    specs: Vec<StreamSpec>,
+    receiver: pw::channel::Receiver<Command>,
+    started: &mpsc::Sender<Result<()>>,
+) -> Result<()> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let core = context
+        .connect_fd_rc(fd, None)
+        .context("connecting to PipeWire")?;
+
+    let format = format_param()?;
+    let mut slots = Vec::new();
+    let mut streams = Vec::new();
+    for spec in specs {
+        let slot = Rc::new(Slot {
+            output: spec.output,
+            format: Cell::new(None),
+            held: Cell::new(std::ptr::null_mut()),
+            problem: RefCell::new(None),
+        });
+        let stream = pw::stream::StreamRc::new(
+            core.clone(),
+            "wayrecall",
+            pw::properties::properties! {
+                *pw::keys::MEDIA_TYPE => "Video",
+                *pw::keys::MEDIA_CATEGORY => "Capture",
+                *pw::keys::MEDIA_ROLE => "Screen",
+            },
+        )?;
+        let listener = stream
+            .add_local_listener_with_user_data(slot.clone())
+            .state_changed(|_, slot, _, new| {
+                use pw::stream::StreamState as S;
+                *slot.problem.borrow_mut() = match new {
+                    S::Error(e) => Some(e),
+                    S::Unconnected => Some("sharing ended".into()),
+                    _ => None,
+                };
+            })
+            .param_changed(|stream, slot, id, param| {
+                if id != ParamType::Format.as_raw() {
+                    return;
+                }
+                let mut info = VideoInfoRaw::new();
+                match param {
+                    Some(param) if info.parse(param).is_ok() => slot.format.set(Some(info)),
+                    _ => return slot.format.set(None),
+                }
+                let updated = (|| -> Result<()> {
+                    let (buffers, meta) = (buffers_param()?, transform_meta_param()?);
+                    stream.update_params(&mut [pod(&buffers)?, pod(&meta)?])?;
+                    Ok(())
+                })();
+                if let Err(e) = updated {
+                    *slot.problem.borrow_mut() = Some(format!("{e:#}"));
+                }
+            })
+            .remove_buffer(|_, slot, buffer| {
+                if slot.held.get() == buffer {
+                    slot.held.set(std::ptr::null_mut());
+                }
+            })
+            .process(|stream, slot| loop {
+                // SAFETY: every dequeued buffer is either held (exactly one)
+                // or queued back right away.
+                unsafe {
+                    let buffer = stream.dequeue_raw_buffer();
+                    if buffer.is_null() {
+                        break;
+                    }
+                    if !has_picture(buffer) {
+                        stream.queue_raw_buffer(buffer);
+                        continue;
+                    }
+                    let previous = slot.held.replace(buffer);
+                    if !previous.is_null() {
+                        stream.queue_raw_buffer(previous);
+                    }
+                }
+            })
+            .register()?;
+        stream.connect(
+            spa::utils::Direction::Input,
+            Some(spec.node),
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut [pod(&format)?],
+        )?;
+        slots.push(slot);
+        streams.push((stream, listener));
+    }
+
+    let quit = mainloop.clone();
+    let _receiver = receiver.attach(mainloop.loop_(), move |command| match command {
+        Command::Sample(reply) => {
+            let shots = slots
+                .iter()
+                .map(|s| Shot {
+                    output: s.output.clone(),
+                    result: s.image(),
+                })
+                .collect();
+            let _ = reply.send(shots);
+        }
+        Command::Quit => quit.quit(),
+    });
+    let _ = started.send(Ok(()));
+    mainloop.run();
+    Ok(())
+}
