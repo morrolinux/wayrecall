@@ -33,6 +33,7 @@ use rustix::process::{setrlimit, Resource, Rlimit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use wayrecall_audio::Piece;
+use wayrecall_core::event::{self, Event, Reason, Screen};
 use wayrecall_core::pack::Level;
 use wayrecall_core::record::Info;
 use wayrecall_core::store::Recorder;
@@ -126,6 +127,16 @@ enum Command {
         #[command(subcommand)]
         action: speech_model::Action,
     },
+    /// Show or change how this PC records.
+    Settings {
+        /// Minutes after which what was recorded can be read: 1, 2, 5 or 10.
+        #[arg(long, value_name = "MINUTES")]
+        slot: Option<u64>,
+        /// Screens to capture, by name (`wayrecall probe` lists them), or
+        /// "all".
+        #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+        screens: Vec<String>,
+    },
     /// Replace the passphrase.
     ChangePassphrase {
         #[command(flatten)]
@@ -143,7 +154,8 @@ enum OnOff {
 struct Options {
     #[arg(long, value_enum, default_value = "auto")]
     backend: BackendChoice,
-    /// Screen to capture, by name; repeat for several. All by default.
+    /// Screen to capture, by name; repeat for several. Those of `settings` by
+    /// default, which are all unless changed.
     #[arg(long = "output")]
     outputs: Vec<String>,
     /// Capture but write nothing.
@@ -237,6 +249,7 @@ fn command() -> Result<()> {
         Command::Verify { unlock, deep } => archive::verify(location, &unlock, deep),
         Command::Service { action } => service::run(&action, location),
         Command::Retention { change } => archive::retention(location, &change),
+        Command::Settings { slot, screens } => archive::settings(location, slot, screens),
         Command::Audio { state } => audio::switch(state == OnOff::On),
         Command::Speech { action } => speech_model::run(&action),
         Command::ChangePassphrase { unlock } => archive::change_passphrase(location, &unlock),
@@ -261,6 +274,13 @@ struct ArchiveSink {
     audio: Option<Audio>,
     listening: Option<Listening>,
     next_expiry: Instant,
+    /// What the last event said, and when the screens were looked at.
+    paused: bool,
+    /// Names of those captured; all if empty.
+    only: Vec<String>,
+    screens: Vec<Screen>,
+    screens_day: u64,
+    next_screens: Instant,
 }
 
 /// Longest side of a reduced picture, and its JPEG quality.
@@ -272,6 +292,7 @@ const FIRST_EXPIRY: Duration = Duration::from_secs(5 * 60);
 const LISTENING_TIME: Duration = Duration::from_secs(6);
 /// How long the text of the last pictures may hold up stopping.
 const READING_TIME: Duration = Duration::from_secs(8);
+const SCREENS_EVERY: Duration = Duration::from_secs(60);
 const EXPIRY_EVERY: Duration = Duration::from_secs(60 * 60);
 
 impl ArchiveSink {
@@ -356,6 +377,7 @@ impl ArchiveSink {
     }
 
     fn finish(mut self) -> Result<()> {
+        self.note(&Event::Stopped);
         let mut stored = Ok(());
         if let Some(audio) = self.audio.take() {
             stored = stored.and(self.store_sounds(audio.finish()));
@@ -395,11 +417,68 @@ impl ArchiveSink {
         if let Some(audio) = &mut self.audio {
             audio.pause(true);
         }
+        if !std::mem::replace(&mut self.paused, true) {
+            self.note(&Event::Paused(Reason::Locked));
+        }
     }
 
     fn resumed(&mut self) {
         if let Some(audio) = &mut self.audio {
             audio.pause(false);
+        }
+        if std::mem::replace(&mut self.paused, false) {
+            self.note(&Event::Resumed);
+        }
+        self.look_at_screens();
+    }
+
+    /// Notes where the screens are, when it changes and once a day: what is
+    /// kept must not depend on what is deleted.
+    fn look_at_screens(&mut self) {
+        if Instant::now() < self.next_screens {
+            return;
+        }
+        self.next_screens = Instant::now() + SCREENS_EVERY;
+        // Only to show them in their places.
+        let (Ok(globals), Ok(now)) = (capture::wayland::probe(), now_ms()) else {
+            return;
+        };
+        let mut screens: Vec<Screen> = globals
+            .outputs
+            .into_iter()
+            .filter(|o| self.only.is_empty() || self.only.contains(&o.name))
+            .map(|o| Screen {
+                name: o.name.clone(),
+                pixels: o.pixels(),
+                place: [
+                    o.position.0,
+                    o.position.1,
+                    o.logical_size.0,
+                    o.logical_size.1,
+                ],
+            })
+            .collect();
+        screens.sort_by(|a, b| a.name.cmp(&b.name));
+        let day = now / 86_400_000;
+        if screens != self.screens || day != self.screens_day {
+            self.note(&Event::Screens(screens.clone()));
+            (self.screens, self.screens_day) = (screens, day);
+        }
+    }
+
+    /// Explains the recording: not a reason to stop it.
+    fn note(&mut self, event: &Event) {
+        let noted = now_ms().and_then(|unix_ms| {
+            let info = Info {
+                unix_ms,
+                media: event::MEDIA.into(),
+                source: event::SOURCE.into(),
+            };
+            self.recorder
+                .record(Level::Text, info, &event::encode(event)?)
+        });
+        if let Err(e) = noted {
+            eprintln!("noting what the recorder does: {e:#}");
         }
     }
 }
@@ -466,7 +545,8 @@ impl Sink {
         if plain_swap() {
             eprintln!("swap does not look encrypted: screenshots in memory may end up on disk");
         }
-        let audio = (!options.audio.is_empty()).then(|| Audio::new(&options.audio));
+        let audio =
+            (!options.audio.is_empty()).then(|| Audio::new(&options.audio, recorder.slot_ms()));
         let mut listening = None;
         if audio.is_some() && !options.no_transcription {
             match speech_model::dir().and_then(Listening::start) {
@@ -489,6 +569,11 @@ impl Sink {
                 .then(|| Reading::start(usize::from(options.ocr_threads)))
                 .transpose()?,
             next_expiry: Instant::now() + FIRST_EXPIRY,
+            paused: false,
+            only: options.outputs.clone(),
+            screens: Vec::new(),
+            screens_day: 0,
+            next_screens: Instant::now(),
         })))
     }
 
@@ -513,6 +598,12 @@ impl Sink {
     fn paused(&mut self) {
         if let Self::Archive(archive) = self {
             archive.paused();
+        }
+    }
+
+    fn started(&mut self) {
+        if let Self::Archive(archive) = self {
+            archive.note(&Event::Started);
         }
     }
 
@@ -611,10 +702,19 @@ fn probe() -> Result<()> {
 
 fn run(
     location: &Location,
-    options: Options,
+    mut options: Options,
     interval: Duration,
     count: Option<u64>,
 ) -> Result<()> {
+    if options.outputs.is_empty() && !options.dry_run && options.debug_plain.is_none() {
+        // Without an archive it is found out below.
+        if let Ok(store) = location.open() {
+            options.outputs = store
+                .settings()
+                .map_err(|e| Final::error(format!("{e:#}")))?
+                .screens;
+        }
+    }
     // Before asking for consent: a missing archive is found out first.
     let mut sink = Sink::open(location, &options)?;
     let result = capture_loop(&mut sink, &options, interval, count);
@@ -630,14 +730,20 @@ fn capture_loop(
 ) -> Result<()> {
     let mut backend = capture::open(options.backend)?;
     eprintln!("backend: {}", backend.name());
+    if !options.outputs.is_empty() {
+        eprintln!("only these screens: {}", options.outputs.join(", "));
+    }
     // Only now: while the dialog is open the default signal action is right.
     let stop = Stop::new()?;
     let mut lock = lock::LockMonitor::new()?;
+    sink.started();
     let verbose = options.verbose || interval.is_zero();
     if !verbose {
         eprintln!("recording; Ctrl+C to stop");
     }
     let mut paused = false;
+    // Said once, not at every capture.
+    let mut none = false;
     let mut round = 0;
     let mut next = Instant::now();
     loop {
@@ -673,8 +779,11 @@ fn capture_loop(
             }
             continue;
         }
-        if shots.is_empty() {
-            eprintln!("no matching screen");
+        if shots.is_empty() != none {
+            none = shots.is_empty();
+            if none {
+                eprintln!("no matching screen among those connected");
+            }
         }
         let mut saved = 0;
         for shot in shots {

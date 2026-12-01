@@ -375,8 +375,8 @@ fn a_crash_loses_at_most_the_record_being_written() {
 fn a_pack_takes_only_its_own_slot_and_month() {
     let pc = Pc::new();
     let mut w = Writer::create(&pc.path("w"), &pc.epoch(), Level::Full, T).unwrap();
-    assert!(w.append(info(T + 599_999), b"x").is_ok());
-    assert!(w.append(info(T + 600_000), b"x").is_err());
+    assert!(w.append(info(T + 299_999), b"x").is_ok());
+    assert!(w.append(info(T + 300_000), b"x").is_err());
     assert!(w.append(info(T - 1), b"x").is_err());
     let january = T + 40 * 86_400_000;
     assert!(Writer::create(&pc.path("j"), &pc.epoch(), Level::Full, january).is_err());

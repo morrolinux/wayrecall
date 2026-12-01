@@ -111,12 +111,12 @@ fn a_pack_closes_when_its_time_is_over() {
     let case = Case::new();
     let mut r = case.recorder();
     add(&mut r, T, "a");
-    r.tick(T + 599_999).unwrap();
+    r.tick(T + 299_999).unwrap();
     assert!(case.packs().is_empty());
     // Text has another minute.
-    r.tick(T + 659_999).unwrap();
+    r.tick(T + 359_999).unwrap();
     assert!(case.packs().is_empty());
-    r.tick(T + 660_000).unwrap();
+    r.tick(T + 360_000).unwrap();
     assert_eq!(case.packs().len(), 1);
     // Readable while the recorder is still running.
     assert_eq!(case.texts(), ["a"]);
@@ -310,14 +310,17 @@ fn retention_deletes_only_what_is_old_enough() {
     assert!(store.verify().unwrap().is_empty());
     let mut longer = store.retention().unwrap();
     longer.set(Level::Full, None).unwrap();
+    assert!(store.set_retention(&longer).is_err(), "longer than text");
+    longer.set(Level::Full, Some(200)).unwrap();
+    longer.set(Level::Text, None).unwrap();
     store.set_retention(&longer).unwrap();
     assert!(store.verify().unwrap().is_empty());
     assert_eq!(
         case.recorder().expire(T + 300 * DAY).unwrap().len(),
-        8,
-        "only text is due"
+        6,
+        "only pictures are due"
     );
-    assert_eq!(case.texts().len(), 6);
+    assert_eq!(case.texts().len(), 8);
     // A pack lost by accident is still noticed.
     fs::remove_file(&case.packs()[0]).unwrap();
     assert_eq!(store.verify().unwrap().len(), 1);
@@ -353,7 +356,7 @@ fn retention_never_deletes_by_mistake() {
 #[test]
 fn late_text_does_not_scatter() {
     const MIN: u64 = 60_000;
-    const SLOT: u64 = 10 * MIN;
+    const SLOT: u64 = 5 * MIN;
     let case = Case::new();
     let mut r = case.recorder();
     let text = |r: &mut Recorder, at: u64| add(r, at, "x");
@@ -387,4 +390,77 @@ fn late_text_does_not_scatter() {
     r.finish().unwrap();
     assert_eq!(case.packs().len(), 4);
     assert!(case.store().verify().unwrap().is_empty());
+}
+
+#[test]
+fn the_slot_can_be_changed() {
+    const MIN: u64 = 60_000;
+    let case = Case::new();
+    assert_eq!(case.recorder().slot_ms(), 5 * MIN);
+    let mut settings = case.store().settings().unwrap();
+    // A pack must not cross a day.
+    for minutes in [0, 3, 7, 60] {
+        settings.slot_minutes = minutes;
+        assert!(case.store().set_settings(&settings).is_err());
+    }
+    settings.slot_minutes = 1;
+    case.store().set_settings(&settings).unwrap();
+    let mut r = case.recorder();
+    add(&mut r, T, "a");
+    add(&mut r, T + 2 * MIN, "b");
+    assert_eq!(case.packs().len(), 1);
+    r.finish().unwrap();
+    // Packs of different lengths live together.
+    settings.slot_minutes = 10;
+    case.store().set_settings(&settings).unwrap();
+    let mut r = case.recorder();
+    add(&mut r, T + 10 * MIN, "c");
+    add(&mut r, T + 19 * MIN, "d");
+    r.finish().unwrap();
+    assert_eq!(case.packs().len(), 3);
+    assert_eq!(case.texts(), ["a", "b", "c", "d"]);
+    // Written before screens could be chosen.
+    let old = br#"{"v":1,"slot_minutes":2}"#;
+    fs::write(case.base.join("settings.json"), old).unwrap();
+    let mut settings = case.store().settings().unwrap();
+    assert!(settings.slot_minutes == 2 && settings.screens.is_empty());
+    settings.screens = vec!["DP-1".into()];
+    case.store().set_settings(&settings).unwrap();
+    assert_eq!(case.store().settings().unwrap(), settings);
+    settings.screens.push(" ".into());
+    assert!(case.store().set_settings(&settings).is_err());
+    // Damaged settings are not the defaults.
+    fs::write(case.base.join("settings.json"), b"{}").unwrap();
+    assert!(Recorder::open(case.store()).is_err());
+}
+
+#[test]
+fn a_reader_takes_in_what_is_new() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    add(&mut r, T, "a");
+    r.finish().unwrap();
+    let mut reader = Reader::unlock(&case.store(), &case.account).unwrap();
+    let all = |reader: &Reader| reader.find(0, u64::MAX / 2).0;
+    assert_eq!(all(&reader).len(), 1);
+    let mut r = case.recorder();
+    add(&mut r, T + 1000, "b");
+    // Another month, with a key of its own.
+    add(&mut r, T + 40 * DAY, "c");
+    r.finish().unwrap();
+    assert_eq!(all(&reader).len(), 1);
+    reader.refresh().unwrap();
+    let found = all(&reader);
+    assert_eq!(found.len(), 3);
+    assert_eq!(*reader.read(&found[2]).unwrap().data, b"c");
+    assert_eq!(reader.days(&[Level::Text]).len(), 2);
+    assert!(reader.days(&[Level::Full]).is_empty());
+    // Only what the manifest lists is read.
+    let mut other = found[0].clone();
+    other.entry.len += 1;
+    assert!(reader.read(&other).is_err());
+    // It can be used by another thread.
+    std::thread::spawn(move || reader.read(&found[0]).unwrap())
+        .join()
+        .unwrap();
 }

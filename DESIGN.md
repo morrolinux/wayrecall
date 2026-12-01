@@ -102,7 +102,7 @@ Unità minima: un fotogramma, un pezzo di audio, un testo. Ogni record è **un f
 Il costo fisso di age (qualche centinaio di byte) è trascurabile per immagini e audio; i testi vengono raggruppati.
 
 ### 5.2 Pacchetti
-Un pacchetto raccoglie i record di una fascia di tempo fissa (10 minuti), uno per livello. Serve solo a raggruppare i file: senza, ci sarebbero migliaia di file al giorno per schermo, e lo storage vedrebbe l'istante di ogni cattura. I record vengono comunque cifrati e scritti su disco appena prodotti:
+Un pacchetto raccoglie i record di una fascia di tempo fissa (5 minuti, configurabile), uno per livello. Serve solo a raggruppare i file: senza, ci sarebbero migliaia di file al giorno per schermo, e lo storage vedrebbe l'istante di ogni cattura. I record vengono comunque cifrati e scritti su disco appena prodotti:
 
 | Livello | Contenuto | Retention predefinita |
 |---|---|---|
@@ -111,14 +111,14 @@ Un pacchetto raccoglie i record di una fascia di tempo fissa (10 minuti), uno pe
 | `audio` | Opus, tracce separate | 30 giorni |
 | `text` | OCR, trascrizioni | 90 giorni |
 
-Tutti i valori sono configurabili. La retention vale **ovunque**: S3, cartella locale, indici e miniature in cache. `thin` serve a conservare una traccia visiva dopo la scadenza di `full`, per la stessa durata del testo.
+Tutti i valori sono configurabili, ma niente dura più del testo, che è l'indice di tutto. La retention vale **ovunque**: S3, cartella locale, indici e miniature in cache. `thin` serve a conservare una traccia visiva dopo la scadenza di `full`, per la stessa durata del testo.
 
-Deduplicazione di `full`: un fotogramma identico si salva di nuovo solo ogni 5 minuti o a nuova fascia; un cambiamento fino allo 0,5% dei blocchi (cursore, orologio) al massimo ogni 30 secondi, confrontando sempre con l'ultimo salvato. `thin`: lato lungo fino a 1280 pixel, qualità 60, solo se è cambiato qualcosa o ogni 10 minuti.
+Deduplicazione di `full`: un fotogramma identico si salva di nuovo solo ogni 5 minuti; un cambiamento fino allo 0,5% dei blocchi (cursore, orologio) al massimo ogni 30 secondi, confrontando sempre con l'ultimo salvato. `thin`: lato lungo fino a 1280 pixel, qualità 60, solo se è cambiato qualcosa o ogni 10 minuti.
 
 I livelli nascono **alla registrazione**: dopo, per creare le versioni ridotte servirebbe la chiave di lettura. La retention diventa così una semplice cancellazione di file, possibile senza chiavi.
 
 - I pacchetti `text` si chiudono 60 secondi dopo la fascia: il testo arriva in ritardo.
-- Il testo di uno schermo e quello di una traccia hanno tipi diversi: `application/x-wayrecall-text` e `application/x-wayrecall-speech` (orario d'inizio, durata, testo).
+- Il testo di uno schermo e quello di una traccia hanno tipi diversi: `application/x-wayrecall-text` e `application/x-wayrecall-speech` (orario d'inizio, durata, testo). Nello stesso livello `application/x-wayrecall-event`: avvio, stop, pausa, ripresa, disposizione degli schermi.
 - I record si scrivono uno alla volta: un arresto improvviso perde solo quello in corso.
 - L'elenco interno (orari, posizioni, hash di ogni record) è cifrato e permette di scaricare e verificare un solo record. Manca nei pacchetti recuperati dopo un arresto, che si leggono interi. Gli identificativi dei pacchetti sono casuali.
 - A fine fascia il pacchetto si chiude e diventa immutabile.
@@ -295,7 +295,7 @@ Prese dal proprietario:
 - Immagini ridotte conservate 90 giorni.
 - Con S3, copia locale solo come buffer: eliminata alla conferma.
 - TPM non obbligatorio e non prioritario.
-- Ritardo di caricamento predefinito 0; fasce da 10 minuti; buffer senza rete fino a 20 GiB, poi pausa con avviso.
+- Ritardo di caricamento predefinito 0; fasce da 5 minuti, configurabili; buffer senza rete fino a 20 GiB, poi pausa con avviso.
 - X25519 con formato versionato; post-quantum in seguito.
 
-Ancora da decidere: toolkit dell'app (fase 7), licenza (prima di pubblicare il repo).
+Toolkit dell'app: egui. Ancora da decidere: licenza (prima di pubblicare il repo).

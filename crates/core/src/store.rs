@@ -1,10 +1,11 @@
 //! The local archive folder. See DESIGN.md, section 5.4.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -18,6 +19,7 @@ use crate::manifest::{self, Entry, Log};
 use crate::pack::{self, Item, Level, Part, Writer};
 use crate::record::{Info, Record};
 use crate::retention::{Expired, Retention};
+use crate::settings::Settings;
 use crate::signed::Signed;
 use crate::{time, Id};
 
@@ -32,6 +34,7 @@ const DIRS: [&str; 8] = [
     "packs",
 ];
 
+#[derive(Clone)]
 pub struct Store {
     base: PathBuf,
 }
@@ -256,7 +259,25 @@ impl Store {
     /// Nothing is deleted until the recorder applies it.
     pub fn set_retention(&self, retention: &Retention) -> Result<()> {
         retention.check()?;
+        retention.check_order()?;
         write_json(&self.path("retention.json"), retention)
+    }
+
+    /// The defaults, where none was set.
+    pub fn settings(&self) -> Result<Settings> {
+        let path = self.path("settings.json");
+        if !path.exists() {
+            return Ok(Settings::default());
+        }
+        let settings: Settings = read_json(&path)?;
+        settings.check()?;
+        Ok(settings)
+    }
+
+    /// The recorder reads them when it starts.
+    pub fn set_settings(&self, settings: &Settings) -> Result<()> {
+        settings.check()?;
+        write_json(&self.path("settings.json"), settings)
     }
 
     pub fn expired(&self) -> Result<Expired> {
@@ -362,10 +383,10 @@ impl NewPassphrase<'_> {
 const TEXT_GRACE_MS: u64 = 60 * 1000;
 
 /// The oldest time slot whose pack stays open.
-fn oldest(level: Level, now: u64) -> u64 {
+fn oldest(level: Level, now: u64, slot_ms: u64) -> u64 {
     match level {
-        Level::Text => time::slot(now.saturating_sub(TEXT_GRACE_MS)),
-        _ => time::slot(now),
+        Level::Text => time::slot(now.saturating_sub(TEXT_GRACE_MS), slot_ms),
+        _ => time::slot(now, slot_ms),
     }
 }
 
@@ -377,6 +398,7 @@ pub struct Recorder {
     /// By level and time slot.
     open: HashMap<(Level, u64), Writer>,
     epoch: Option<Epoch>,
+    slot_ms: u64,
     // Released when dropped.
     _lock: File,
 }
@@ -410,7 +432,9 @@ impl Recorder {
             "this device is not certified"
         );
         let log = Log::open(&store.log_path(&device.public().id), device.public())?;
+        let slot_ms = store.settings()?.slot_ms();
         let mut recorder = Self {
+            slot_ms,
             store,
             device,
             log,
@@ -480,16 +504,24 @@ impl Recorder {
         Ok(epoch)
     }
 
+    /// Length of the time slots, as set when it was opened.
+    pub fn slot_ms(&self) -> u64 {
+        self.slot_ms
+    }
+
     pub fn record(&mut self, level: Level, info: Info, data: &[u8]) -> Result<()> {
         let now = info.unix_ms;
-        let slot = time::slot(now);
+        let slot_ms = self.slot_ms;
+        let slot = time::slot(now, slot_ms);
         // Not the later ones: this may just be late.
-        self.close_where(|l, s| l == level && s < oldest(l, now))?;
+        self.close_where(|l, s| l == level && s < oldest(l, now, slot_ms))?;
         if !self.open.contains_key(&(level, slot)) {
             let epoch = self.epoch_for(&time::month(now))?;
             let dir = self.store.path("open");
-            self.open
-                .insert((level, slot), Writer::create_in(&dir, &epoch, level, now)?);
+            self.open.insert(
+                (level, slot),
+                Writer::create_in(&dir, &epoch, level, now, slot_ms)?,
+            );
         }
         let writer = self.open.get_mut(&(level, slot)).context("no open pack")?;
         writer.append(info, data)
@@ -498,8 +530,9 @@ impl Recorder {
     /// Closes the packs whose time slot is over, even with nothing to add.
     pub fn tick(&mut self, unix_ms: u64) -> Result<()> {
         // Later slots as well: the clock was set back.
-        let current = time::slot(unix_ms);
-        self.close_where(|level, slot| !(oldest(level, unix_ms)..=current).contains(&slot))
+        let slot_ms = self.slot_ms;
+        let current = time::slot(unix_ms, slot_ms);
+        self.close_where(|level, slot| !(oldest(level, unix_ms, slot_ms)..=current).contains(&slot))
     }
 
     fn close_where(&mut self, which: impl Fn(Level, u64) -> bool) -> Result<()> {
@@ -553,27 +586,63 @@ impl Recorder {
 }
 
 /// Reads the archive.
-pub struct Reader<'a> {
-    store: &'a Store,
+pub struct Reader {
+    store: Store,
     devices: Vec<DeviceArchive>,
+    /// Closed packs never change.
+    indexes: Mutex<HashMap<Id, Arc<Vec<Item>>>>,
 }
 
 struct DeviceArchive {
+    public: DevicePublic,
+    key: DeviceReader,
     entries: Vec<Entry>,
+    by_pack: HashMap<Id, usize>,
     epochs: HashMap<Id, EpochReader>,
 }
 
+impl DeviceArchive {
+    fn update(&mut self, store: &Store) -> Result<()> {
+        let expired = store.expired()?;
+        let mut entries = store.entries(&self.public)?;
+        // Deleted on purpose.
+        entries.retain(|e| !expired.covers(e) || store.pack_path(&e.pack).exists());
+        for (id, signed) in &store.epochs(&self.public)? {
+            if !self.epochs.contains_key(id) {
+                self.epochs
+                    .insert(*id, EpochReader::unlock(signed, &self.key)?);
+            }
+        }
+        self.by_pack = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.pack, i))
+            .collect();
+        self.entries = entries;
+        Ok(())
+    }
+
+    /// Whether the (verified) manifest has exactly this.
+    fn lists(&self, entry: &Entry) -> bool {
+        self.by_pack
+            .get(&entry.pack)
+            .is_some_and(|i| self.entries[*i] == *entry)
+    }
+}
+
 /// One record, located but not read yet.
+#[derive(Clone)]
 pub struct Found {
     pub entry: Entry,
     pub info: Info,
     place: Place,
 }
 
+#[derive(Clone)]
 enum Place {
     Indexed {
         seq: usize,
-        items: std::rc::Rc<Vec<Item>>,
+        items: Arc<Vec<Item>>,
     },
     /// A pack recovered after a crash: the record's number.
     Whole(usize),
@@ -589,30 +658,50 @@ impl Found {
     }
 }
 
-impl<'a> Reader<'a> {
+impl Reader {
     /// `account` must come from this store's sealed account, which proves
     /// that the public keys beside it are the right ones.
-    pub fn unlock(store: &'a Store, account: &Account) -> Result<Self> {
+    pub fn unlock(store: &Store, account: &Account) -> Result<Self> {
         ensure!(
             store.sealed_account()?.public == account.public(),
             "another account"
         );
-        let expired = store.expired()?;
         let mut devices = Vec::new();
-        for device in store.devices()? {
-            let mut entries = store.entries(&device)?;
-            // Deleted on purpose.
-            entries.retain(|e| !expired.covers(e) || store.pack_path(&e.pack).exists());
+        for public in store.devices()? {
             let sealed: SealedReadKey = read_json(&store.path("device/read-key.json"))?;
-            let reader = DeviceReader::unlock(&sealed, &device, account)?;
-            let epochs = store
-                .epochs(&device)?
-                .iter()
-                .map(|(id, signed)| Ok((*id, EpochReader::unlock(signed, &reader)?)))
-                .collect::<Result<_>>()?;
-            devices.push(DeviceArchive { entries, epochs });
+            let mut device = DeviceArchive {
+                key: DeviceReader::unlock(&sealed, &public, account)?,
+                public,
+                entries: Vec::new(),
+                by_pack: HashMap::new(),
+                epochs: HashMap::new(),
+            };
+            device.update(store)?;
+            devices.push(device);
         }
-        Ok(Self { store, devices })
+        Ok(Self {
+            store: store.clone(),
+            devices,
+            indexes: Mutex::default(),
+        })
+    }
+
+    /// Takes in what was recorded since.
+    pub fn refresh(&mut self) -> Result<()> {
+        let store = &self.store;
+        self.devices.iter_mut().try_for_each(|d| d.update(store))
+    }
+
+    /// Days with something recorded at that level, oldest first.
+    pub fn days(&self, levels: &[Level]) -> Vec<String> {
+        let days: BTreeSet<&String> = self
+            .devices
+            .iter()
+            .flat_map(|d| &d.entries)
+            .filter(|e| levels.contains(&e.level))
+            .map(|e| &e.day)
+            .collect();
+        days.into_iter().cloned().collect()
     }
 
     /// Records taken in `from..to`, oldest first, and the packs that could
@@ -651,6 +740,10 @@ impl<'a> Reader<'a> {
             .context("the key of this month is missing")
     }
 
+    fn indexes(&self) -> std::sync::MutexGuard<'_, HashMap<Id, Arc<Vec<Item>>>> {
+        self.indexes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn locate(&self, device: &DeviceArchive, entry: &Entry) -> Result<Vec<Found>> {
         let epoch = self.epoch(device, entry)?;
         let found = |info: &Info, place| Found {
@@ -659,8 +752,16 @@ impl<'a> Reader<'a> {
             place,
         };
         if let Some(part) = entry.index {
-            let bytes = self.part(entry, &part)?;
-            let items = std::rc::Rc::new(pack::read_index(&bytes, entry, epoch)?);
+            let known = self.indexes().get(&entry.pack).cloned();
+            let items = match known {
+                Some(items) => items,
+                None => {
+                    let bytes = self.part(entry, &part)?;
+                    let items = Arc::new(pack::read_index(&bytes, entry, epoch)?);
+                    self.indexes().insert(entry.pack, items.clone());
+                    items
+                }
+            };
             return Ok((0..items.len())
                 .map(|seq| {
                     let items = items.clone();
@@ -711,7 +812,7 @@ impl<'a> Reader<'a> {
         let device = self
             .devices
             .iter()
-            .find(|d| d.entries.contains(entry))
+            .find(|d| d.lists(entry))
             .context("pack of another archive")?;
         self.whole(entry, self.epoch(device, entry)?)
     }
@@ -721,7 +822,7 @@ impl<'a> Reader<'a> {
         let device = self
             .devices
             .iter()
-            .find(|d| d.entries.contains(entry))
+            .find(|d| d.lists(entry))
             .context("record of another archive")?;
         let epoch = self.epoch(device, entry)?;
         match &found.place {

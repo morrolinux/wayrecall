@@ -18,7 +18,7 @@ use wayrecall_core::Id;
 use wayrecall_core::{speech, text};
 use zeroize::Zeroizing;
 
-pub use query::Hit;
+pub use query::{Hit, Span};
 
 const FORMAT: i64 = 1;
 /// A recorder saves at least every 5 minutes: a longer silence is a pause, and
@@ -240,6 +240,11 @@ impl Index {
     /// in that order.
     pub fn search(&self, words: &str, from: u64, to: u64, limit: usize) -> Result<Vec<Hit>> {
         query::search(&self.db, words, from, to, limit)
+    }
+
+    /// For each of the words, when and where it was.
+    pub fn spans(&self, words: &str, from: u64, to: u64) -> Result<Vec<Vec<Span>>> {
+        query::spans(&self.db, words, from, to)
     }
 }
 

@@ -4,8 +4,6 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::time::Duration;
 
-use wayrecall_core::time;
-
 use crate::capture::pixels::RgbImage;
 
 const BLOCK: usize = 32;
@@ -112,8 +110,7 @@ impl Dedup {
         }
         let change = last.print.change(print);
         if change == 0.0 {
-            // Every pack starts with a picture of each screen.
-            return time::slot(unix_ms) != time::slot(last.unix_ms) && age >= self.policy.every;
+            return false;
         }
         age >= self.policy.every && (change > self.policy.small || age >= self.policy.small_every)
     }
@@ -136,7 +133,7 @@ mod tests {
 
     use super::*;
 
-    /// A multiple of the slot length.
+    /// A multiple of every slot length.
     const T: u64 = 1_796_119_200_000;
     const W: usize = 1000;
 
@@ -189,7 +186,7 @@ mod tests {
         d.saved("C", same.clone(), T + 10_000);
         assert!(d.wants("C", &same, T + 5000), "clock went back");
         d.saved("A", same.clone(), T + 599_000);
-        assert!(d.wants("A", &same, T + 600_000), "new slot");
+        assert!(!d.wants("A", &same, T + 600_000), "a new slot is no reason");
         d.reset();
         assert!(d.wants("A", &same, T + 599_001));
     }

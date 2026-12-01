@@ -15,6 +15,7 @@ use wayrecall_core::pack::Level;
 use wayrecall_core::speech;
 use wayrecall_core::store::{Found, NewStore, Problem, Reader, Recorder, Store};
 use wayrecall_index::{Hit, Index};
+use wayrecall_view::printable;
 
 use crate::prompt::{self, Terminal};
 
@@ -76,6 +77,41 @@ pub struct RetentionChange {
     /// Delete now what is past its time, instead of at the next recording.
     #[arg(long)]
     apply: bool,
+}
+
+pub fn settings(location: &Location, slot: Option<u64>, screens: Vec<String>) -> Result<()> {
+    let store = location.open()?;
+    let mut settings = store.settings()?;
+    let change = slot.is_some() || !screens.is_empty();
+    if let Some(minutes) = slot {
+        settings.slot_minutes = minutes;
+    }
+    if !screens.is_empty() {
+        let all = screens.iter().any(|s| s == "all");
+        ensure!(!all || screens.len() == 1, "either all, or some names");
+        settings.screens = if all { Vec::new() } else { screens };
+        // One that is not connected now may be later.
+        if let Ok(globals) = crate::capture::wayland::probe() {
+            for name in &settings.screens {
+                if !globals.outputs.iter().any(|o| o.name == *name) {
+                    eprintln!("{name} is not connected now");
+                }
+            }
+        }
+    }
+    if change {
+        store.set_settings(&settings)?;
+    }
+    println!("slot: {} minutes", settings.slot_minutes);
+    if settings.screens.is_empty() {
+        println!("screens: all");
+    } else {
+        println!("screens: {}", settings.screens.join(", "));
+    }
+    if change {
+        println!("a running recorder uses it from its next start");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -165,12 +201,15 @@ fn level(text: &str) -> Result<Level> {
 /// Start and end of what the text means: a whole day, or an instant.
 fn parse_when(text: &str) -> Result<(Timestamp, Timestamp)> {
     let zone = TimeZone::system();
-    if let Ok(day) = text.parse::<Date>() {
+    // A date with a time would be taken as a date, without the time.
+    let day = text.trim().len() <= "2026-12-01".len();
+    if let Some(day) = day.then(|| text.trim().parse::<Date>().ok()).flatten() {
         let start = day.to_zoned(zone.clone())?;
         let end = day.tomorrow()?.to_zoned(zone)?;
         return Ok((start.timestamp(), end.timestamp()));
     }
     let at = text
+        .trim()
         .replace(' ', "T")
         .parse::<DateTime>()
         .with_context(|| format!("not a day or time: {text}"))?
@@ -280,7 +319,7 @@ pub fn status(location: &Location) -> Result<()> {
 fn status_open(store: &Store) -> Result<()> {
     for (level, size, written) in store.open_packs()? {
         println!(
-            "  {}: {:.1} MiB being recorded, last write {}; readable when its 10 minutes are over",
+            "  {}: {:.1} MiB being recorded, last write {}; readable when its time slot is over",
             level.name(),
             size as f64 / 1_048_576.0,
             jiff::Zoned::try_from(written)?.strftime("%T")
@@ -331,7 +370,7 @@ pub fn list(location: &Location, unlock: &Unlock, period: &Period) -> Result<()>
     }
     eprintln!("{} records", found.len());
     if !store.open_packs()?.is_empty() {
-        eprintln!("the 10 minutes being recorded are not shown yet");
+        eprintln!("what is being recorded is not shown yet");
     }
     report(&problems);
     ensure!(problems.is_empty(), "{} unreadable packs", problems.len());
@@ -356,22 +395,6 @@ pub struct Search {
     /// Also save the picture or the sound of each moment here, as plain files.
     #[arg(long, value_name = "DIR")]
     export: Option<PathBuf>,
-}
-
-/// Text from the screen is whatever was there: it must not control the
-/// terminal.
-fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let hidden = c.is_control()
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-            if hidden {
-                '\u{fffd}'
-            } else {
-                c
-            }
-        })
-        .collect()
 }
 
 /// The words as typed: the shell took the quotes of "two words".
@@ -425,7 +448,7 @@ pub fn search(location: &Location, unlock: &Unlock, search: &Search) -> Result<(
     }
     eprintln!("{} moments", hits.len());
     if !store.open_packs()?.is_empty() {
-        eprintln!("the 10 minutes being recorded are not searched yet");
+        eprintln!("what is being recorded is not searched yet");
     }
     if let Some(out) = &search.export {
         export_hits(&reader, &hits, out)?;
@@ -563,6 +586,7 @@ fn file_name(f: &Found) -> Result<String> {
         "image/jpeg" => "jpg",
         "text/plain" | wayrecall_core::text::MEDIA | speech::MEDIA => "txt",
         wayrecall_audio::MEDIA => "ogg",
+        wayrecall_core::event::MEDIA => "json",
         _ => "bin",
     };
     Ok(format!(
@@ -571,4 +595,27 @@ fn file_name(f: &Found) -> Result<String> {
         crate::file_safe(&f.info.source),
         f.entry.level.name()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_and_times() {
+        let (from, to) = parse_when("2026-12-01").unwrap();
+        assert_eq!(to.as_second() - from.as_second(), 86_400);
+        for text in [
+            "2026-12-01T10:30",
+            "2026-12-01 10:30",
+            "2026-12-01T10:30:00",
+        ] {
+            let (at, end) = parse_when(text).unwrap();
+            assert_eq!(at, end, "{text}");
+            assert_eq!(at.as_second() - from.as_second(), 10 * 3600 + 30 * 60);
+        }
+        for text in ["", "yesterday", "2026-13-01", "10:30"] {
+            assert!(parse_when(text).is_err(), "{text}");
+        }
+    }
 }

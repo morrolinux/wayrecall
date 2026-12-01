@@ -19,7 +19,6 @@ use spa::param::ParamType;
 use spa::pod::{self, Pod, Value};
 use spa::utils::SpaTypes;
 use wayrecall_audio::{Piece, Track, RATE};
-use wayrecall_core::time::SLOT_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Source {
@@ -88,6 +87,8 @@ pub fn switch(on: bool) -> Result<()> {
 /// Starts paused.
 pub struct Audio {
     sources: Vec<Source>,
+    /// Pieces do not cross its multiples.
+    slot_ms: u64,
     paused: bool,
     running: Option<Running>,
     retry: Instant,
@@ -101,8 +102,9 @@ struct Running {
 }
 
 impl Audio {
-    pub fn new(sources: &[Source]) -> Self {
+    pub fn new(sources: &[Source], slot_ms: u64) -> Self {
         Self {
+            slot_ms,
             sources: sources.to_vec(),
             paused: true,
             running: None,
@@ -168,10 +170,10 @@ impl Audio {
         let (commands, receiver) = pw::channel::channel();
         let (tx, sounds) = mpsc::channel();
         let sources = self.sources.clone();
-        let paused = self.paused;
+        let (paused, slot_ms) = (self.paused, self.slot_ms);
         let thread = std::thread::Builder::new()
             .name("audio".into())
-            .spawn(move || record(&sources, paused, receiver, tx))?;
+            .spawn(move || record(&sources, slot_ms, paused, receiver, tx))?;
         self.running = Some(Running {
             commands,
             sounds,
@@ -287,6 +289,7 @@ fn samples(buffer: &mut pw::buffer::Buffer) -> Option<Vec<f32>> {
 
 fn record(
     sources: &[Source],
+    slot_ms: u64,
     paused: bool,
     receiver: pw::channel::Receiver<Command>,
     out: mpsc::Sender<Sound>,
@@ -325,7 +328,7 @@ fn record(
         }
         let input = Rc::new(RefCell::new(Input {
             source: *source,
-            track: Track::new(SLOT_MS),
+            track: Track::new(slot_ms),
             heard: Instant::now(),
             failed: false,
             paused: true,

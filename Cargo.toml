@@ -23,13 +23,14 @@ wayrecall-index = { path = "crates/index" }
 wayrecall-ocr = { path = "crates/ocr" }
 wayrecall-audio = { path = "crates/audio" }
 wayrecall-speech = { path = "crates/speech" }
+wayrecall-view = { path = "crates/view" }
 wayrecall-core = { path = "crates/core" }
 zeroize = "1"
 # Only to download the speech model, when asked to.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [workspace]
-members = ["crates/core", "crates/ocr", "crates/index", "crates/onnx", "crates/audio", "crates/speech"]
+members = ["crates/core", "crates/ocr", "crates/index", "crates/onnx", "crates/audio", "crates/speech", "crates/view", "crates/app"]
 
 # Argon2 is unusably slow without optimisation.
 [profile.dev.package."*"]

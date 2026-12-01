@@ -1,6 +1,6 @@
 # wayrecall
 
-Private, local screen and audio memory for any Wayland desktop. **Current state: screen and audio capture into an encrypted local archive, with search of what was on the screen and of what was said, read back from the command line.** Unchanged pictures are left out and old ones deleted.
+Private, local screen and audio memory for any Wayland desktop. **Current state: screen and audio capture into an encrypted local archive, with search of what was on the screen and of what was said, read back from the command line or from a first version of the app.** Unchanged pictures are left out and old ones deleted.
 
 The encryption has had no external review. Design and threat model: `DESIGN.md`. Pictures are encrypted as they are taken, with a public key: recording never needs the passphrase and cannot read what it wrote. Losing both the passphrase and the recovery key makes the archive unreadable.
 
@@ -45,6 +45,14 @@ Tracks are separate, Opus at 24 kbit/s, in pieces of up to 30 seconds. Audio pau
 
 What is said is written down on the PC, in 25 European languages recognised by themselves, at the lowest priority. The model takes about 1 GB of memory while somebody speaks and is dropped after 5 minutes of silence. Audio is kept 30 days and the transcript 90: `wayrecall retention --audio DAYS --text DAYS`. `--no-transcription` records the sound only. Without headphones the microphone hears the speakers too, and the same words are found twice. `speech download` is the only command that uses the network; `--from DIR` installs the files from a folder. Hashes are fixed in the program.
 
+To look through it (prototype):
+
+```
+wayrecall-app [--archive DIR] [--lock-after MINUTES]
+```
+
+Scenes as cards, the newest first; one search over what was seen and said; inside a scene the screens in their places (click for one alone, Esc for all, drag the edges), time from left to right, and the sound. It captures nothing and has no network. It locks after 15 minutes without use, but **not yet when the session is locked**. While it is on a screen that is being recorded, what it shows is recorded again. Needs OpenGL (EGL), libxkbcommon and ALSA (`libasound`).
+
 To record in the background from every login (systemd user service):
 
 ```
@@ -55,7 +63,9 @@ wayrecall service start | stop | status | remove
 
 Stopping the sharing from the desktop's panel, or declining the dialog, stops the service until `service start` or the next login; a crash restarts it. If it ends on an error a desktop notification says so. It has no network access and its memory is kept out of swap. Installing also adds a desktop file, so that the portal knows wayrecall by name and its consent holds from any terminal.
 
-Reading commands ask for the passphrase (`--recovery` for the recovery key). What is being recorded can be read once its 10-minute slot is over or recording stops.
+Reading commands ask for the passphrase (`--recovery` for the recovery key). What is being recorded can be read once its time slot (5 minutes; `wayrecall settings --slot 1|2|5|10`) is over or recording stops. Nothing can be kept longer than text.
+
+Every screen is captured unless some are chosen: `wayrecall settings --screens DP-1,DP-2` (`all` for all again; `wayrecall probe` lists the names). It also holds for the service, from its next start. `run --output NAME` overrides it.
 
 A screen that did not change is stored again only every 5 minutes; a tiny change (a caret, a clock) at most every 30 seconds, so the last 30 seconds of tiny changes are lost when recording stops. `--keep-all` stores every full picture. `--verbose` prints a line per capture: in a visible terminal those lines change the screen and defeat this. A reduced picture is stored at most once a minute.
 
@@ -74,6 +84,8 @@ dev/run cargo test --workspace
 dev/run dev/test-sway.sh     # headless end-to-end test, needs the release build
 PODMAN_ARGS="--tmpfs /small:size=3m" dev/run dev/test-archive.sh   # the archive, full disk included
 
+dev/run cargo build --release --workspace --bins --examples
+dev/run dev/test-app.sh      # the app, driven with keyboard and mouse on made-up days
 dev/run dev/test-audio.sh    # audio; with the model in .cargo-home/models, the transcription too
 
 podman build -t wayrecall-service -f dev/service/Containerfile dev/service

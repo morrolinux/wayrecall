@@ -20,10 +20,15 @@ pub struct Hit {
     pub lines: Vec<String>,
 }
 
-struct Span {
-    first: u64,
-    last: u64,
-    text: String,
+/// Words seen or heard for some time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub device: String,
+    pub source: String,
+    pub first: u64,
+    pub last: u64,
+    /// Not trusted.
+    pub text: String,
 }
 
 /// FTS5 expressions, one per word or quoted phrase.
@@ -46,14 +51,13 @@ fn terms(words: &str) -> Vec<String> {
     terms
 }
 
-pub fn search(db: &Connection, words: &str, from: u64, to: u64, limit: usize) -> Result<Vec<Hit>> {
+pub fn spans(db: &Connection, words: &str, from: u64, to: u64) -> Result<Vec<Vec<Span>>> {
     let terms = terms(words);
     ensure!(!terms.is_empty(), "nothing to search for");
     let (from, to) = (from.min(i64::MAX as u64), to.min(i64::MAX as u64));
-    // Per term and screen, the spans that match.
     let mut matches = Vec::new();
     for term in &terms {
-        let mut screens: BTreeMap<(String, String), Vec<Span>> = BTreeMap::new();
+        let mut spans = Vec::new();
         let mut statement = db.prepare_cached(
             "SELECT c.device, c.source, s.first, s.last, l.text
              FROM words w
@@ -65,17 +69,35 @@ pub fn search(db: &Connection, words: &str, from: u64, to: u64, limit: usize) ->
         )?;
         let mut rows = statement.query(params![term, from as i64, to as i64])?;
         while let Some(row) = rows.next()? {
-            screens
-                .entry((row.get(0)?, row.get(1)?))
-                .or_default()
-                .push(Span {
-                    first: u64::try_from(row.get::<_, i64>(2)?)?,
-                    last: u64::try_from(row.get::<_, i64>(3)?)?,
-                    text: row.get(4)?,
-                });
+            spans.push(Span {
+                device: row.get(0)?,
+                source: row.get(1)?,
+                first: u64::try_from(row.get::<_, i64>(2)?)?,
+                last: u64::try_from(row.get::<_, i64>(3)?)?,
+                text: row.get(4)?,
+            });
         }
-        matches.push(screens);
+        matches.push(spans);
     }
+    Ok(matches)
+}
+
+pub fn search(db: &Connection, words: &str, from: u64, to: u64, limit: usize) -> Result<Vec<Hit>> {
+    let (from, to) = (from.min(i64::MAX as u64), to.min(i64::MAX as u64));
+    // Per term and screen, the spans that match.
+    let matches: Vec<BTreeMap<(String, String), Vec<Span>>> = spans(db, words, from, to)?
+        .into_iter()
+        .map(|spans| {
+            let mut screens: BTreeMap<_, Vec<Span>> = BTreeMap::new();
+            for span in spans {
+                screens
+                    .entry((span.device.clone(), span.source.clone()))
+                    .or_default()
+                    .push(span);
+            }
+            screens
+        })
+        .collect();
 
     let mut hits = Vec::new();
     for (screen, spans) in &matches[0] {

@@ -51,6 +51,8 @@ grep -qaP '\xff\xd8\xff\xe0..JFIF' "$f"; check $? "control: the search finds a p
 
 (pass="abacus abacus abacus abacus abacus abacus abacus"; unlock list) >"$work/log" 2>&1; [ $? = 1 ] && ! grep -q HEADLESS "$work/log"; check $? "wrong passphrase"
 printf '%s\n' "$recovery" | "$bin" list --level full --recovery >"$work/log" 2>&1 && [ "$(grep -c HEADLESS "$work/log")" = 4 ]; check $? "recovery key"
+unlock list --level text >"$work/log" 2>/dev/null; [ "$(grep -c x-wayrecall-event "$work/log")" = 3 ]; check $? "start, screens and stop are noted"
+unlock export --level text --out "$work/ev" >/dev/null 2>&1; cat "$work"/ev/*recorder* >"$work/log"; grep -q started "$work/log" && grep -q '"HEADLESS-1","place":\[0,0,800,600\],"pixels":\[800,600\]' "$work/log" && grep -q stopped "$work/log"; check $? "with the place of the screens"
 "$bin" verify >"$work/log" && unlock verify --deep >"$work/log"; check $? "verify"
 
 # Stopped politely: nothing left open. Killed: repaired at the next start.
@@ -77,6 +79,8 @@ check $? "the last picture kept is the current screen"
 "$bin" run --verbose --interval 0.3 >"$work/log" 2>&1 & p=$!; sleep 1; "$bin" retention --apply >"$work/two" 2>&1; rc=$?; kill $p; wait $p
 [ $rc = 1 ] && grep -q 'applies it by itself' "$work/two"; check $? "retention is not applied under a running recorder"
 "$bin" retention --full 7 --text forever >/dev/null && "$bin" retention >"$work/log" && grep -qx 'full: 7 days' "$work/log" && grep -qx 'text: forever' "$work/log" && grep -qx 'thin: 90 days' "$work/log"; check $? "retention settings"
+! "$bin" retention --full 5 --text 4 >/dev/null 2>&1 && ! "$bin" retention --audio forever --text 90 >/dev/null 2>&1; check $? "nothing is kept longer than text"
+"$bin" settings --slot 2 | grep -q '2 minutes' && ! "$bin" settings --slot 3 >/dev/null 2>&1 && "$bin" settings --slot 5 >/dev/null; check $? "slot settings"
 ! "$bin" retention --full 0 >/dev/null 2>&1 && ! "$bin" retention --full x >/dev/null 2>&1; check $? "bad retention is refused"
 now=$(total); "$bin" retention --apply | grep -q '^0 packs deleted' && [ "$(total)" = "$now" ]; check $? "nothing recent is deleted"
 before=$(total)
@@ -113,8 +117,8 @@ unlock search promemoria --export "$work/hit" >/dev/null 2>&1; f=$(ls "$work/hit
 ! grep -rqa -e Fattura -e Promemoria "$arch"; check $? "no plain text in the archive or index"
 rm -rf "$arch/index"; unlock search fattura 2>/dev/null | grep -q Fattura; check $? "the index is rebuilt"
 unlock export --level text --out "$work/t" >/dev/null 2>&1; grep -qr Promemoria "$work/t"; check $? "text export"
-before=$(unlock list --level text 2>/dev/null | wc -l); "$bin" run --no-ocr --interval 0.5 --count 3 >"$work/log" 2>&1
-[ "$(unlock list --level text 2>/dev/null | wc -l)" = "$before" ]; check $? "--no-ocr"
+before=$(unlock list --level text 2>/dev/null | grep -c x-wayrecall-text); "$bin" run --no-ocr --interval 0.5 --count 3 >"$work/log" 2>&1
+[ "$(unlock list --level text 2>/dev/null | grep -c x-wayrecall-text)" = "$before" ]; check $? "--no-ocr"
 
 # The recorder must not fill the archive with its own output.
 before=$(total)
@@ -138,4 +142,15 @@ if [ -d /small ]; then
 else echo "skip full disk: no /small"; fi
 
 [ $fails = 0 ] || tail -20 "$work/log"
+# Chosen screens.
+export SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc* | head -1); swaymsg -q create_output; sleep 2
+"$bin" settings --screens HEADLESS-2 >"$work/log" 2>&1 && grep -qx 'screens: HEADLESS-2' "$work/log"; check $? "screens can be chosen"
+from=$(date +%FT%T); sleep 1; run --count 2; unlock list --level full --from "$from" >"$work/two" 2>/dev/null
+[ "$(grep -c HEADLESS-2 "$work/two")" = 2 ] && ! grep -q HEADLESS-1 "$work/two"; check $? "only they are captured"
+rm -rf "$work/ev"; unlock export --level text --from "$from" --out "$work/ev" >/dev/null 2>&1; cat "$work"/ev/*recorder* | grep screens >"$work/log"; grep -q HEADLESS-2 "$work/log" && ! grep -q HEADLESS-1 "$work/log"; check $? "and noted"
+from=$(date +%FT%T); sleep 1; run --count 1 --output HEADLESS-1; unlock list --level full --from "$from" 2>/dev/null | grep -q HEADLESS-1; check $? "--output comes first"
+"$bin" settings --screens DP-9 2>&1 | grep -q 'DP-9 is not connected now'; check $? "a screen that is not there is pointed out"
+(timeout 4 "$bin" run --interval 0.3 2>&1; true) >"$work/log"; [ "$(grep -c 'no matching screen' "$work/log")" = 1 ]; check $? "said once"
+! "$bin" settings --screens all,HEADLESS-1 >/dev/null 2>&1 && "$bin" settings --screens all | grep -qx 'screens: all'; check $? "all again"
+from=$(date +%FT%T); sleep 1; run --count 1; [ "$(unlock list --level full --from "$from" 2>/dev/null | grep -c HEADLESS)" = 2 ]; check $? "both are captured"
 echo "failures: $fails"; kill $sway; exit $((fails>0))

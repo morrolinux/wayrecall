@@ -67,10 +67,23 @@ impl Globals {
 pub struct OutputInfo {
     pub name: String,
     pub position: (i32, i32),
-    logical_size: (i32, i32),
+    pub logical_size: (i32, i32),
     /// Width, height and refresh rate.
     mode: (i32, i32, i32),
     transform: Transform,
+}
+
+impl OutputInfo {
+    /// Width and height of its upright pictures.
+    pub fn pixels(&self) -> [u32; 2] {
+        let (w, h, _) = self.mode;
+        let (w, h) = (w.unsigned_abs(), h.unsigned_abs());
+        if self.transform.swaps_axes() {
+            [h, w]
+        } else {
+            [w, h]
+        }
+    }
 }
 
 struct Output {

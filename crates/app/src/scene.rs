@@ -1,0 +1,574 @@
+//! One scene: the screens in their places, time from left to right, and what
+//! was said.
+
+use std::collections::HashMap;
+
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Painter, Rect, Sense, Stroke,
+    StrokeKind, Ui,
+};
+use jiff::civil::Date;
+use wayrecall_view::{printable, Day, Page, Scene, Shot};
+
+use crate::composite::{in_a_row, Edge, Layout, Placed};
+use crate::home::{color, SINCE};
+use crate::times;
+use crate::ui::{self, Open, ACCENT};
+use crate::worker::Size;
+
+const LANE: f32 = 20.0;
+const LANE_NAME: f32 = 92.0;
+/// Sound is fetched this far ahead.
+const AHEAD: u64 = 60_000;
+/// Text read this long before a picture may not be on it any more.
+const SAME_MS: u64 = 30_000;
+
+pub struct View {
+    date: Date,
+    scene: Scene,
+    at: u64,
+    /// The screen shown alone.
+    alone: Option<String>,
+    layouts: HashMap<Vec<String>, Layout>,
+    problem: Option<String>,
+    followed: u64,
+}
+
+impl View {
+    pub fn new(date: Date, scene: Scene, at: u64, alone: Option<String>) -> Self {
+        Self {
+            date,
+            scene,
+            at,
+            alone,
+            layouts: HashMap::new(),
+            problem: None,
+            followed: 0,
+        }
+    }
+}
+
+pub fn show(open: &mut Open, ui: &mut Ui) {
+    let Some(mut view) = open.view.take() else {
+        return;
+    };
+    let Some(day) = open.days.get(&view.date).map(|d| d.day.clone()) else {
+        open.want_day(view.date);
+        egui::CentralPanel::default().show(ui, |ui| ui.spinner());
+        open.view = Some(view);
+        return;
+    };
+    let mut keep = keys(open, &mut view, &day, ui);
+    if open.player.playing() {
+        view.at = open.player.at();
+        if view.at >= view.scene.end {
+            open.player.stop();
+            view.at = view.scene.end - 1;
+        }
+        fetch(open, &view, &day);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    egui::Panel::bottom("lanes").show(ui, |ui| lanes(open, &mut view, &day, ui));
+    egui::Panel::right("said")
+        .default_size(300.0)
+        .resizable(true)
+        .show(ui, |ui| side(open, &mut view, &day, ui));
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(Color32::from_gray(10)))
+        .show(ui, |ui| keep &= screens(open, &mut view, &day, ui));
+    if keep {
+        open.view = Some(view);
+    } else {
+        ui::close(open);
+    }
+}
+
+/// Whether to stay.
+fn keys(open: &mut Open, view: &mut View, day: &Day, ui: &Ui) -> bool {
+    // Not while typing.
+    if ui.ctx().memory(|m| m.focused().is_some()) {
+        return true;
+    }
+    let pressed = |k| ui.input(|i| i.key_pressed(k));
+    if pressed(Key::Escape) && view.alone.take().is_none() {
+        return false;
+    }
+    if pressed(Key::Space) {
+        toggle(open, view);
+    }
+    let shown = |s: &&Shot| {
+        view.scene.contains(s.unix_ms) && view.alone.as_ref().is_none_or(|a| *a == s.screen)
+    };
+    let mut to = None;
+    if pressed(Key::ArrowRight) {
+        to = day
+            .shots
+            .iter()
+            .filter(shown)
+            .map(|s| s.unix_ms)
+            .find(|t| *t > view.at);
+    }
+    if pressed(Key::ArrowLeft) {
+        to = day
+            .shots
+            .iter()
+            .rev()
+            .filter(shown)
+            .map(|s| s.unix_ms)
+            .find(|t| *t < view.at);
+    }
+    if let Some(at) = to {
+        seek(open, view, at);
+    }
+    true
+}
+
+fn seek(open: &mut Open, view: &mut View, at: u64) {
+    view.at = at.clamp(view.scene.start, view.scene.end - 1);
+    if open.player.playing() {
+        play(open, view);
+    }
+}
+
+fn play(open: &mut Open, view: &mut View) {
+    view.problem = open.player.play(view.at).err().map(|e| format!("{e:#}"));
+}
+
+fn toggle(open: &mut Open, view: &mut View) {
+    if open.player.playing() {
+        open.player.stop();
+    } else {
+        play(open, view);
+    }
+}
+
+fn fetch(open: &mut Open, view: &View, day: &Day) {
+    for sound in &day.sounds {
+        // The longest piece lasts 30 seconds.
+        let near = sound.unix_ms + 30_000 > view.at && sound.unix_ms < view.at + AHEAD;
+        if near && !open.search.without.contains(&sound.track) {
+            if let Some(id) = open.player.want(sound.unix_ms, &sound.track) {
+                open.worker
+                    .ask(crate::worker::Ask::Sound(id, sound.found.clone()));
+            }
+        }
+    }
+}
+
+/// Whether to stay.
+fn screens(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) -> bool {
+    let area = ui.available_rect_before_wrap();
+    if let Some(name) = view.alone.clone() {
+        let response = ui.allocate_rect(area, Sense::click());
+        let painter = ui.painter_at(area);
+        screen(open, view, day, &painter, area, &name, true);
+        if response.clicked() {
+            view.alone = None;
+        }
+        return true;
+    }
+    let placed = placed(day, &view.scene, view.at);
+    if placed.is_empty() {
+        ui.centered_and_justified(|ui| ui.weak("Only sound"));
+        return true;
+    }
+    let names: Vec<String> = placed.iter().map(|p| format!("{p:?}")).collect();
+    let mut layout = view
+        .layouts
+        .remove(&names)
+        .unwrap_or_else(|| Layout::new(placed));
+    let whole = layout.area(area.shrink(8.0));
+    let mut clicked = None;
+    for (i, s) in layout.screens.clone().iter().enumerate() {
+        let rect = layout.rect(s, whole).shrink(2.0);
+        let response = ui.interact(rect, ui.scope_id().with(("screen", i)), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Screen {}", s.name))
+        });
+        let painter = ui.painter_at(rect.expand(2.0));
+        let large = rect.width() * ui.ctx().pixels_per_point() > 640.0;
+        screen(open, view, day, &painter, rect, &s.name, large);
+        if response.hovered() {
+            painter.rect_stroke(rect, 2.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
+        }
+        if response.clicked() {
+            clicked = Some(s.name.clone());
+        }
+    }
+    let mut reset = false;
+    for (i, (edge, bar)) in layout.edges(whole).into_iter().enumerate() {
+        let response = ui.interact(
+            bar,
+            ui.scope_id().with(("edge", i)),
+            Sense::click_and_drag(),
+        );
+        let (icon, delta, length) = match edge {
+            Edge::X(_) => (
+                CursorIcon::ResizeHorizontal,
+                response.drag_delta().x,
+                whole.width(),
+            ),
+            Edge::Y(_) => (
+                CursorIcon::ResizeVertical,
+                response.drag_delta().y,
+                whole.height(),
+            ),
+        };
+        if response.hovered() || response.dragged() {
+            ui.ctx().set_cursor_icon(icon);
+            ui.painter().rect_filled(bar.shrink(2.5), 1.0, ACCENT);
+        }
+        if response.dragged() {
+            layout.drag(edge, delta / length.max(1.0));
+        }
+        reset |= response.double_clicked();
+    }
+    if reset {
+        layout.reset();
+    }
+    view.layouts.insert(names, layout);
+    if clicked.is_some() {
+        view.alone = clicked;
+    }
+    true
+}
+
+/// The screens, where they were.
+pub fn placed(day: &Day, scene: &Scene, at: u64) -> Vec<Placed> {
+    let known: Vec<Placed> = day
+        .screens_at(at)
+        .unwrap_or_default()
+        .iter()
+        .map(|s| Placed {
+            name: s.name.clone(),
+            place: s.place,
+        })
+        .collect();
+    // Every screen of the scene must have a place.
+    let all = |n: &String| known.iter().any(|k| k.name == *n);
+    if !known.is_empty() && scene.screens.iter().all(all) {
+        known
+    } else {
+        in_a_row(&scene.screens)
+    }
+}
+
+/// What a screen was showing.
+pub fn shot<'a>(day: &'a Day, scene: &Scene, name: &str, at: u64) -> Option<&'a Shot> {
+    let since = scene.start.saturating_sub(SINCE);
+    day.shot_at(name, at, since).or_else(|| {
+        // Not stored yet at this point: the first of the scene.
+        day.shots_in(at, scene.end)
+            .iter()
+            .find(|s| s.screen == name)
+    })
+}
+
+/// What is left of a screen at this moment: the picture, or its text.
+fn screen(
+    open: &mut Open,
+    view: &View,
+    day: &Day,
+    painter: &Painter,
+    rect: Rect,
+    name: &str,
+    large: bool,
+) {
+    painter.rect_filled(rect, 2.0, Color32::from_gray(22));
+    let since = view.scene.start.saturating_sub(SINCE);
+    let shot = shot(day, &view.scene, name, view.at);
+    let page = day.page_at(name, view.at.max(shot.map_or(0, |s| s.unix_ms)), since);
+    let words = terms(&open.search.words);
+    let Some(shot) = shot else {
+        match page {
+            Some(page) => {
+                let pixels = pixels(day, name, page.unix_ms);
+                skeleton(painter, rect, page, pixels, &words);
+                note(painter, rect, "text only, the picture is gone");
+            }
+            None => {
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    name,
+                    FontId::proportional(13.0),
+                    Color32::from_gray(90),
+                );
+            }
+        }
+        return;
+    };
+    // Until the large one is there, the small one.
+    let texture = if large {
+        open.pictures
+            .get(&open.worker, shot, Size::Large)
+            .or_else(|| open.pictures.get(&open.worker, shot, Size::Small))
+    } else {
+        open.pictures.get(&open.worker, shot, Size::Small)
+    };
+    let Some(texture) = texture else {
+        return;
+    };
+    let inner = ui::fit(texture.resolution_vec2(), rect);
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    painter.image(texture.id(), inner, uv, Color32::WHITE);
+
+    // Only where it is known to be.
+    let same = page.filter(|p| {
+        p.unix_ms == shot.unix_ms
+            || (!shot.full && p.unix_ms <= shot.unix_ms && shot.unix_ms - p.unix_ms <= SAME_MS)
+    });
+    let size = pixels(day, name, shot.unix_ms).or(shot.full.then(|| texture.resolution_vec2()));
+    if let (Some(page), Some(size)) = (same, size.filter(|_| !words.is_empty())) {
+        for line in page.lines.iter().filter(|l| has(&l.text, &words)) {
+            let r = place(line.place, size, inner).expand(2.0);
+            painter.rect_filled(r, 2.0, ACCENT.gamma_multiply(0.22));
+            painter.rect_stroke(r, 2.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
+        }
+    }
+    if !shot.full && large {
+        let away = shot.unix_ms.abs_diff(view.at) / 1000;
+        note(
+            painter,
+            rect,
+            &format!("reduced picture, taken {away} s from this moment"),
+        );
+    }
+}
+
+fn pixels(day: &Day, name: &str, at: u64) -> Option<egui::Vec2> {
+    let screen = day.screens_at(at)?.iter().find(|s| s.name == name)?;
+    let [w, h] = screen.pixels;
+    (w > 0 && h > 0).then(|| vec2(w as f32, h as f32))
+}
+
+fn note(painter: &Painter, rect: Rect, text: &str) {
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::proportional(12.0),
+        Color32::from_gray(230),
+    );
+    let at = rect.left_bottom() + vec2(8.0, -galley.size().y - 8.0);
+    let back = Rect::from_min_size(at, galley.size()).expand(4.0);
+    painter.rect_filled(back, 3.0, Color32::from_black_alpha(190));
+    painter.galley(at, galley, Color32::WHITE);
+}
+
+fn place([x, y, w, h]: [u32; 4], size: egui::Vec2, inner: Rect) -> Rect {
+    let scale = vec2(inner.width() / size.x, inner.height() / size.y);
+    Rect::from_min_size(
+        inner.min + vec2(x as f32, y as f32) * scale,
+        vec2(w as f32, h as f32) * scale,
+    )
+}
+
+/// The screen drawn again from its text.
+pub fn skeleton(
+    painter: &Painter,
+    rect: Rect,
+    page: &Page,
+    pixels: Option<egui::Vec2>,
+    words: &[String],
+) {
+    // Without its size: as far as the text goes.
+    let size = pixels.unwrap_or_else(|| {
+        page.lines.iter().fold(vec2(1280.0, 720.0), |s, l| {
+            vec2(
+                s.x.max(l.place[0].saturating_add(l.place[2]) as f32),
+                s.y.max(l.place[1].saturating_add(l.place[3]) as f32),
+            )
+        })
+    });
+    let inner = ui::fit(size, rect);
+    painter.rect_filled(inner, 2.0, Color32::from_gray(30));
+    let painter = painter.with_clip_rect(inner.intersect(painter.clip_rect()));
+    for line in &page.lines {
+        let r = place(line.place, size, inner);
+        let marked = has(&line.text, words);
+        // Too small to read: a bar shows where it was.
+        if r.height() < 5.0 {
+            painter.rect_filled(
+                r.shrink2(vec2(0.0, r.height() * 0.2)),
+                0.0,
+                Color32::from_gray(85),
+            );
+        } else {
+            let color = if marked {
+                ACCENT
+            } else {
+                Color32::from_gray(200)
+            };
+            painter.text(
+                r.left_center(),
+                Align2::LEFT_CENTER,
+                printable(&line.text),
+                FontId::proportional((r.height() * 0.8).min(40.0)),
+                color,
+            );
+        }
+    }
+}
+
+/// The words searched for, as the index takes them apart.
+fn terms(words: &str) -> Vec<String> {
+    words
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn has(text: &str, words: &[String]) -> bool {
+    let text = text.to_lowercase();
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|w| words.iter().any(|t| w.starts_with(t.as_str())))
+}
+
+/// Time from left to right: pictures of each screen, and voices.
+fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
+    ui.add_space(6.0);
+    let mut back = false;
+    ui.horizontal(|ui| {
+        let label = if open.player.playing() {
+            "Pause"
+        } else {
+            "Play"
+        };
+        if ui.button(label).clicked() {
+            toggle(open, view);
+        }
+        ui.monospace(times::seconds(view.at));
+        ui.label(ui::small(format!(
+            "{}, {} to {}",
+            times::title(view.date),
+            times::clock(view.scene.start),
+            times::clock(view.scene.end)
+        )));
+        if let Some(name) = &view.alone {
+            back = ui.button(format!("{name}: show all screens")).clicked();
+        }
+        if let Some(problem) = &view.problem {
+            ui.colored_label(ui.visuals().warn_fg_color, problem);
+        }
+    });
+    if back {
+        view.alone = None;
+    }
+    let scene = view.scene.clone();
+    let rows = scene.screens.len() + scene.tracks.len();
+    let size = vec2(ui.available_width(), rows as f32 * LANE + 6.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let time = Rect::from_min_max(pos2(rect.left() + LANE_NAME, rect.top()), rect.max);
+    let length = (scene.end - scene.start).max(1) as f32;
+    let x = |at: u64| {
+        let share = at.saturating_sub(scene.start) as f32 / length;
+        time.left() + time.width() * share.min(1.0)
+    };
+    let painter = ui.painter_at(rect);
+    for (i, name) in scene.screens.iter().chain(&scene.tracks).enumerate() {
+        let top = rect.top() + i as f32 * LANE;
+        let lane =
+            Rect::from_min_size(pos2(time.left(), top + 2.0), vec2(time.width(), LANE - 4.0));
+        painter.rect_filled(lane, 2.0, ui.visuals().faint_bg_color);
+        painter.text(
+            pos2(rect.left() + 4.0, lane.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(12.0),
+            ui.visuals().weak_text_color(),
+        );
+        if i < scene.screens.len() {
+            for shot in day
+                .shots
+                .iter()
+                .filter(|s| s.screen == *name && scene.contains(s.unix_ms))
+            {
+                painter.vline(
+                    x(shot.unix_ms),
+                    lane.y_range(),
+                    Stroke::new(1.0, Color32::from_gray(130)),
+                );
+            }
+        } else {
+            for said in day
+                .said
+                .iter()
+                .filter(|s| s.track == *name && scene.contains(s.unix_ms))
+            {
+                let end = x(said.end()).max(x(said.unix_ms) + 2.0);
+                let bar = Rect::from_x_y_ranges(x(said.unix_ms)..=end, lane.y_range());
+                painter.rect_filled(bar, 1.0, color(name));
+            }
+        }
+    }
+    painter.vline(x(view.at), rect.y_range(), Stroke::new(2.0, ACCENT));
+    if let Some(p) = response.interact_pointer_pos() {
+        let share = ((p.x - time.left()) / time.width()).clamp(0.0, 1.0);
+        seek(open, view, scene.start + (length * share) as u64);
+    }
+    ui.add_space(4.0);
+}
+
+/// What was said, or the text of the screen shown alone.
+fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
+    ui.add_space(6.0);
+    let words = terms(&open.search.words);
+    let mut to = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let mut any = false;
+            for said in day.said.iter().filter(|s| view.scene.contains(s.unix_ms)) {
+                any = true;
+                let now = (said.unix_ms..said.end()).contains(&view.at);
+                let response = ui
+                    .scope(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(color(&said.track), &said.track);
+                            ui.label(ui::small(times::seconds(said.unix_ms)));
+                        });
+                        let mut text = egui::RichText::new(printable(&said.text));
+                        if now {
+                            text = text.strong();
+                        }
+                        if has(&said.text, &words) {
+                            text = text.color(ACCENT);
+                        }
+                        ui.add(egui::Label::new(text).wrap().sense(Sense::click()))
+                    })
+                    .inner;
+                if response.clicked() {
+                    to = Some(said.unix_ms);
+                }
+                if now && view.followed != said.unix_ms {
+                    view.followed = said.unix_ms;
+                    response.scroll_to_me(Some(egui::Align::Center));
+                }
+                ui.add_space(6.0);
+            }
+            if !any {
+                ui.weak("Nothing said");
+            }
+            let name = view.alone.as_ref().or(view.scene.screens.first());
+            let page =
+                name.and_then(|n| day.page_at(n, view.at, view.scene.start.saturating_sub(SINCE)));
+            if let (Some(name), Some(page)) = (name, page) {
+                ui.separator();
+                egui::CollapsingHeader::new(format!("Text on {name}"))
+                    .default_open(view.alone.is_some())
+                    .show(ui, |ui| {
+                        for line in &page.lines {
+                            let mut text = egui::RichText::new(printable(&line.text)).small();
+                            if has(&line.text, &words) {
+                                text = text.color(ACCENT);
+                            }
+                            ui.add(egui::Label::new(text).wrap());
+                        }
+                    });
+            }
+        });
+    if let Some(at) = to {
+        seek(open, view, at);
+    }
+}

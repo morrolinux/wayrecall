@@ -121,6 +121,7 @@ pub struct Writer {
     path: PathBuf,
     head: Head,
     to: Recipient,
+    slot_ms: u64,
     slot: u64,
     items: Vec<Item>,
     hasher: blake3::Hasher,
@@ -143,16 +144,30 @@ fn sync_dir(path: &Path) -> Result<()> {
 
 impl Writer {
     /// Creates the pack in a directory, named after its id.
-    pub fn create_in(dir: &Path, epoch: &Epoch, level: Level, unix_ms: u64) -> Result<Self> {
+    pub fn create_in(
+        dir: &Path,
+        epoch: &Epoch,
+        level: Level,
+        unix_ms: u64,
+        slot_ms: u64,
+    ) -> Result<Self> {
         let id = Id::random()?;
-        Self::start(&dir.join(format!("{id}.pack")), id, epoch, level, unix_ms)
+        let path = dir.join(format!("{id}.pack"));
+        Self::start(&path, id, epoch, level, unix_ms, slot_ms)
     }
 
     pub fn create(path: &Path, epoch: &Epoch, level: Level, unix_ms: u64) -> Result<Self> {
-        Self::start(path, Id::random()?, epoch, level, unix_ms)
+        Self::start(path, Id::random()?, epoch, level, unix_ms, time::SLOT_MS)
     }
 
-    fn start(path: &Path, id: Id, epoch: &Epoch, level: Level, unix_ms: u64) -> Result<Self> {
+    fn start(
+        path: &Path,
+        id: Id,
+        epoch: &Epoch,
+        level: Level,
+        unix_ms: u64,
+        slot_ms: u64,
+    ) -> Result<Self> {
         ensure!(
             time::month(unix_ms) == epoch.month,
             "the epoch is for {}",
@@ -182,7 +197,8 @@ impl Writer {
             path: path.to_owned(),
             head,
             to: epoch.recipient()?,
-            slot: time::slot(unix_ms),
+            slot_ms,
+            slot: time::slot(unix_ms, slot_ms),
             items: Vec::new(),
             hasher: {
                 let mut hasher = blake3::Hasher::new();
@@ -200,7 +216,7 @@ impl Writer {
 
     /// Whether a record taken at that time goes into this pack.
     pub fn accepts(&self, unix_ms: u64) -> bool {
-        time::slot(unix_ms) == self.slot
+        time::slot(unix_ms, self.slot_ms) == self.slot
     }
 
     pub fn append(&mut self, info: Info, data: &[u8]) -> Result<()> {

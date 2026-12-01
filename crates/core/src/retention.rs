@@ -40,6 +40,19 @@ impl Retention {
         Ok(())
     }
 
+    /// Text is the index of everything else, and is kept at least as long.
+    pub(crate) fn check_order(&self) -> Result<()> {
+        let rank = |level| self.days(level).map_or(u64::MAX, u64::from);
+        for level in Level::ALL {
+            ensure!(
+                rank(level) <= rank(Level::Text),
+                "{} would be kept longer than text, which cannot be: shorten it, or keep text longer",
+                level.name()
+            );
+        }
+        Ok(())
+    }
+
     pub fn days(&self, level: Level) -> Option<u32> {
         self.days.get(&level).copied()
     }
@@ -113,6 +126,21 @@ mod tests {
         r.set(Level::Full, None).unwrap();
         assert_eq!(r.cutoff(Level::Full, now), None);
         assert!(r.set(Level::Full, Some(0)).is_err());
+    }
+
+    #[test]
+    fn nothing_outlives_the_text() {
+        let set = |level, days| {
+            let mut r = Retention::default();
+            r.set(level, days).unwrap();
+            r.check_order().is_ok()
+        };
+        assert!(Retention::default().check_order().is_ok());
+        assert!(set(Level::Audio, Some(90)));
+        assert!(!set(Level::Audio, Some(91)));
+        assert!(!set(Level::Full, None));
+        assert!(!set(Level::Text, Some(89)));
+        assert!(set(Level::Text, None));
     }
 
     #[test]

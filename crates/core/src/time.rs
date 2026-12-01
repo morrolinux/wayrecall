@@ -1,6 +1,7 @@
 //! UTC calendar dates from Unix milliseconds.
 
-pub const SLOT_MS: u64 = 10 * 60 * 1000;
+/// Length of a slot, unless set otherwise.
+pub const SLOT_MS: u64 = 5 * 60 * 1000;
 
 /// "YYYY-MM-DD"
 pub fn day(unix_ms: u64) -> String {
@@ -25,8 +26,8 @@ pub fn month(unix_ms: u64) -> String {
 }
 
 /// Packs cover fixed slots; a record belongs to the slot it was taken in.
-pub fn slot(unix_ms: u64) -> u64 {
-    unix_ms / SLOT_MS
+pub fn slot(unix_ms: u64, slot_ms: u64) -> u64 {
+    unix_ms / slot_ms
 }
 
 #[cfg(test)]
