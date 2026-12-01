@@ -202,6 +202,11 @@ impl Store {
         self.path(&format!("manifests/{device}.log"))
     }
 
+    /// Where the search index goes.
+    pub fn index_path(&self) -> PathBuf {
+        self.path("index/account.db")
+    }
+
     pub fn sealed_account(&self) -> Result<SealedAccount> {
         read_json(&self.path("account/account.json"))
     }
@@ -668,6 +673,28 @@ impl<'a> Reader<'a> {
         let mut bytes = vec![0; usize::try_from(part.len)?];
         file.read_exact(&mut bytes)?;
         Ok(bytes)
+    }
+
+    /// Text packs, oldest first as far as the manifests tell.
+    pub fn text_packs(&self) -> Vec<Entry> {
+        let mut packs: Vec<Entry> = self
+            .devices
+            .iter()
+            .flat_map(|d| &d.entries)
+            .filter(|e| e.level == Level::Text)
+            .cloned()
+            .collect();
+        packs.sort_by_key(|e| (e.device, e.seq));
+        packs
+    }
+
+    pub fn read_pack(&self, entry: &Entry) -> Result<Vec<Record>> {
+        let device = self
+            .devices
+            .iter()
+            .find(|d| d.entries.contains(entry))
+            .context("pack of another archive")?;
+        self.whole(entry, self.epoch(device, entry)?)
     }
 
     pub fn read(&self, found: &Found) -> Result<Record> {

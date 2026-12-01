@@ -5,5 +5,5 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 exec podman run --rm -i --security-opt label=disable ${PODMAN_ARGS:-} \
-  -v "$root":/src -w /src -e CARGO_HOME=/src/.cargo-home \
+  -v "$root":/src -w /src -e CARGO_HOME=/src/.cargo-home -e XDG_CACHE_HOME=/src/.cargo-home/cache \
   "${IMAGE:-wayrecall-dev}" "$@"

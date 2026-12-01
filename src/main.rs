@@ -3,6 +3,7 @@ mod capture;
 mod dedup;
 mod lock;
 mod prompt;
+mod reading;
 mod service;
 
 use std::fs;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -21,12 +23,14 @@ use capture::wayland::Protocol;
 use capture::{BackendChoice, Final};
 use clap::{Args, Parser, Subcommand};
 use dedup::{Dedup, Fingerprint};
+use reading::{Page, Reading};
 use rustix::process::{setrlimit, Resource, Rlimit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use wayrecall_core::pack::Level;
 use wayrecall_core::record::Info;
 use wayrecall_core::store::Recorder;
+use wayrecall_core::text;
 
 #[derive(Parser)]
 #[command(
@@ -70,6 +74,13 @@ enum Command {
         unlock: Unlock,
         #[command(flatten)]
         period: Period,
+    },
+    /// Find when words were on the screen.
+    Search {
+        #[command(flatten)]
+        unlock: Unlock,
+        #[command(flatten)]
+        search: archive::Search,
     },
     /// Decrypt what was recorded into plain files.
     Export {
@@ -120,6 +131,12 @@ struct Options {
     /// the archive.
     #[arg(long, value_name = "DIR", conflicts_with = "dry_run")]
     debug_plain: Option<PathBuf>,
+    /// Do not read the text on the screen: what is recorded cannot be searched.
+    #[arg(long)]
+    no_ocr: bool,
+    /// Threads reading text, at the lowest priority.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=16))]
+    ocr_threads: u8,
     /// Print a line for every capture. On a visible terminal this changes the
     /// screen, so that every picture is different and gets stored.
     #[arg(long, short)]
@@ -180,6 +197,7 @@ fn command() -> Result<()> {
         }
         Command::Status => archive::status(location),
         Command::List { unlock, period } => archive::list(location, &unlock, &period),
+        Command::Search { unlock, search } => archive::search(location, &unlock, &search),
         Command::Export {
             unlock,
             period,
@@ -204,6 +222,8 @@ struct ArchiveSink {
     /// Absent with --keep-all.
     full: Option<Dedup>,
     thin: Dedup,
+    /// Absent with --no-ocr.
+    reading: Option<Reading>,
     next_expiry: Instant,
 }
 
@@ -212,6 +232,8 @@ const THIN_SIDE: u32 = 1280;
 const THIN_QUALITY: u8 = 60;
 /// Deleting waits for the clock to be set after boot.
 const FIRST_EXPIRY: Duration = Duration::from_secs(5 * 60);
+/// How long the text of the last pictures may hold up stopping.
+const READING_TIME: Duration = Duration::from_secs(8);
 const EXPIRY_EVERY: Duration = Duration::from_secs(60 * 60);
 
 impl ArchiveSink {
@@ -219,7 +241,7 @@ impl ArchiveSink {
         &mut self,
         unix_ms: u64,
         output: &str,
-        image: &RgbImage,
+        image: &Arc<RgbImage>,
         quality: u8,
     ) -> Result<String> {
         let info = || Info {
@@ -240,6 +262,9 @@ impl ArchiveSink {
                 dedup.saved(output, print.clone(), unix_ms);
             }
             done = format!("{} KiB", jpeg.len() / 1024);
+            if let Some(reading) = &self.reading {
+                reading.submit(unix_ms, output, image.clone());
+            }
         }
         if self.thin.wants(output, &print, unix_ms) {
             let jpeg = encode(&reduce(image)?, THIN_QUALITY)?;
@@ -252,6 +277,11 @@ impl ArchiveSink {
 
     fn tick(&mut self) -> Result<()> {
         let now = now_ms()?;
+        if let Some(reading) = &self.reading {
+            for page in reading.pages() {
+                store_text(&mut self.recorder, page)?;
+            }
+        }
         self.recorder.tick(now)?;
         if Instant::now() >= self.next_expiry {
             self.next_expiry = Instant::now() + EXPIRY_EVERY;
@@ -265,12 +295,41 @@ impl ArchiveSink {
         Ok(())
     }
 
+    fn finish(mut self) -> Result<()> {
+        let mut stored = Ok(());
+        if let Some(reading) = self.reading.take() {
+            let skipped = reading.skipped();
+            if skipped > 0 {
+                eprintln!(
+                    "{skipped} pictures were replaced by newer ones before their text was read"
+                );
+            }
+            for page in reading.finish(READING_TIME) {
+                stored = stored.and(store_text(&mut self.recorder, page));
+            }
+        }
+        // The packs are closed in any case.
+        self.recorder
+            .finish()
+            .context("closing the archive")
+            .and(stored)
+    }
+
     fn paused(&mut self) {
         if let Some(full) = &mut self.full {
             full.reset();
         }
         self.thin.reset();
     }
+}
+
+fn store_text(recorder: &mut Recorder, page: Page) -> Result<()> {
+    let info = Info {
+        unix_ms: page.unix_ms,
+        media: text::MEDIA.into(),
+        source: page.output,
+    };
+    recorder.record(Level::Text, info, &text::encode(page.lines)?)
 }
 
 fn reduce(image: &RgbImage) -> Result<RgbImage> {
@@ -321,6 +380,9 @@ impl Sink {
             recorder,
             full: (!options.keep_all).then(|| Dedup::new(dedup::FULL)),
             thin: Dedup::new(dedup::THIN),
+            reading: (!options.no_ocr)
+                .then(|| Reading::start(usize::from(options.ocr_threads)))
+                .transpose()?,
             next_expiry: Instant::now() + FIRST_EXPIRY,
         })))
     }
@@ -330,7 +392,7 @@ impl Sink {
         &mut self,
         unix_ms: u64,
         output: &str,
-        image: &RgbImage,
+        image: &Arc<RgbImage>,
         quality: u8,
     ) -> Result<String> {
         if let Self::Archive(archive) = self {
@@ -358,7 +420,7 @@ impl Sink {
 
     fn finish(self) -> Result<()> {
         match self {
-            Self::Archive(archive) => archive.recorder.finish().context("closing the archive"),
+            Self::Archive(archive) => archive.finish(),
             _ => Ok(()),
         }
     }
@@ -504,6 +566,7 @@ fn capture_loop(
         let mut saved = 0;
         for shot in shots {
             let done = shot.result.and_then(|image| {
+                let image = Arc::new(image);
                 let done = sink.save(stamp, &shot.output, &image, options.quality)?;
                 Ok(format!("{}x{} {done}", image.width, image.height))
             });

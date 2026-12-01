@@ -1,6 +1,6 @@
 # wayrecall
 
-Private, local screen and audio memory for any Wayland desktop. **Current state: screen capture into an encrypted local archive, read back from the command line.** Unchanged pictures are left out and old ones deleted. No audio, OCR or search yet.
+Private, local screen and audio memory for any Wayland desktop. **Current state: screen capture into an encrypted local archive, with text search, read back from the command line.** Unchanged pictures are left out and old ones deleted. No audio yet.
 
 The encryption has had no external review. Design and threat model: `DESIGN.md`. Pictures are encrypted as they are taken, with a public key: recording never needs the passphrase and cannot read what it wrote. Losing both the passphrase and the recovery key makes the archive unreadable.
 
@@ -20,12 +20,17 @@ The encryption has had no external review. Design and threat model: `DESIGN.md`.
 wayrecall init                          # once, in a terminal: shows passphrase and recovery key
 wayrecall run                           # every 5 seconds, until Ctrl+C
 wayrecall status                        # no passphrase needed
+wayrecall search WORDS [--export DIR]   # when the words were on screen, and the pictures
 wayrecall list                          # today; --from / --to for other periods
 wayrecall export --out DIR              # plain files, delete them when done
 wayrecall retention [--full DAYS] [--apply]   # defaults: full pictures 5 days, reduced 90
 wayrecall verify [--deep]               # --deep also decrypts everything
 wayrecall change-passphrase
 ```
+
+Text is read on the PC, from every full picture stored, by a background thread at the lowest priority (`--no-ocr` turns it off). Passwords and messages on the screen are read too, and text is kept 90 days against 5 for pictures: use `wayrecall retention --text DAYS`. Reading adds about 160 MB of memory and is limited to 40% of one core on average; when a screen changes faster, some pictures are not read. The search index is encrypted and can be deleted at any time.
+
+Building downloads a precompiled ONNX Runtime (checked by hash), and the program needs glibc 2.39. Recognition models: PP-OCRv6 tiny, Apache-2.0, see `crates/ocr/models`.
 
 To record in the background from every login (systemd user service):
 

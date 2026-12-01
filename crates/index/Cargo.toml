@@ -1,0 +1,16 @@
+[package]
+name = "wayrecall-index"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Encrypted full-text index, rebuilt from the archive"
+
+[dependencies]
+anyhow = "1"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher", "cache"] }
+wayrecall-core = { path = "../core" }
+zeroize = "1"
+
+[dev-dependencies]
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher"] }
+tempfile = "3"

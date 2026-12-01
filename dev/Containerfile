@@ -2,8 +2,8 @@
 # older than the hosts we target.
 FROM registry.fedoraproject.org/fedora:43
 RUN dnf -y --setopt=install_weak_deps=False install \
-      rust cargo rustfmt clippy clang-devel gcc pkgconf-pkg-config \
+      rust cargo rustfmt clippy clang-devel gcc gcc-c++ pkgconf-pkg-config openssl-devel \
       pipewire-devel dbus-daemon \
       sway grim foot python3-pillow swaybg xdg-desktop-portal xdg-desktop-portal-wlr \
-      pipewire wireplumber procps-ng mesa-dri-drivers age \
+      pipewire wireplumber procps-ng mesa-dri-drivers age dejavu-sans-mono-fonts glibc-langpack-en \
   && setcap -r /usr/bin/sway && dnf clean all

@@ -1,0 +1,14 @@
+[package]
+name = "wayrecall-ocr"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Text recognition on screenshots, with embedded models"
+
+[dependencies]
+anyhow = "1"
+# A pre-release: pinned, its interface still changes.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

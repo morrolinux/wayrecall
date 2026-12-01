@@ -57,6 +57,13 @@ impl Retention {
         Ok(())
     }
 
+    /// Start of the first day to keep; 0 when everything is.
+    pub fn start(&self, level: Level, now_ms: u64) -> u64 {
+        self.days(level).map_or(0, |days| {
+            now_ms.saturating_sub(u64::from(days) * DAY_MS) / DAY_MS * DAY_MS
+        })
+    }
+
     /// Packs from before this day are to be deleted.
     pub fn cutoff(&self, level: Level, now_ms: u64) -> Option<String> {
         let keep = u64::from(self.days(level)?) * DAY_MS;

@@ -18,11 +18,13 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 rustix = { version = "1", features = ["event", "fs", "mm", "process", "termios"] }
 signal-hook = "0.3"
 jiff = "0.2"
+wayrecall-index = { path = "crates/index" }
+wayrecall-ocr = { path = "crates/ocr" }
 wayrecall-core = { path = "crates/core" }
 zeroize = "1"
 
 [workspace]
-members = ["crates/core"]
+members = ["crates/core", "crates/ocr", "crates/index"]
 
 # Argon2 is unusably slow without optimisation.
 [profile.dev.package."*"]

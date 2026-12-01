@@ -15,6 +15,7 @@ pub mod record;
 pub mod retention;
 pub mod signed;
 pub mod store;
+pub mod text;
 pub mod time;
 
 pub use bytes::{Hash, Id, VerifyKey};

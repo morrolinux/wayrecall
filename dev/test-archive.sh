@@ -99,6 +99,23 @@ printf 'x' | dd of="$p" bs=1 seek=500 conv=notrunc 2>/dev/null
 unlock verify --deep >"$work/log" 2>&1; [ $? = 1 ]; check $? "damage is found with it"
 cp "$work/saved" "$p"
 
+# Text is read and found.
+show() { LC_ALL=C.UTF-8 foot -o colors.background=ffffff -o colors.foreground=202020 -f 'DejaVu Sans Mono:size=14' sh -c "printf '$1'; sleep 30" >/dev/null 2>&1 & shown=$!; sleep 1.5; }
+show 'Fattura 2026/0412 del fornitore Rossi\n\nPerche la riunione era venerdi\n'
+"$bin" run --interval 0.5 --count 6 >"$work/log" 2>&1; check $? "run with text reading"; kill $shown
+show 'Promemoria: comprare il pane\n'; "$bin" run --interval 0.5 --count 4 >"$work/log" 2>&1; kill $shown
+unlock search fattura >"$work/s" 2>"$work/log"; check $? "search"
+grep -q 'HEADLESS' "$work/s" && grep -q '    .*Fattura' "$work/s"; check $? "found ($(grep -m1 Fattura "$work/s" | tr -s ' '))"
+unlock search perché riunione 2>/dev/null | grep -q riunione; check $? "found whatever the accents"
+[ -z "$(unlock search fattura promemoria 2>/dev/null)" ]; check $? "not together, not found"
+unlock search promemoria --export "$work/hit" >/dev/null 2>&1; f=$(ls "$work/hit"/*-full.jpg 2>/dev/null | head -1); [ -n "$f" ]; check $? "the picture of a moment"
+[ "$(unlock search "del fornitore" 2>/dev/null | grep -c HEADLESS)" = 1 ] && [ -z "$(unlock search "fornitore del" 2>/dev/null)" ]; check $? "phrases"
+! grep -rqa -e Fattura -e Promemoria "$arch"; check $? "no plain text in the archive or index"
+rm -rf "$arch/index"; unlock search fattura 2>/dev/null | grep -q Fattura; check $? "the index is rebuilt"
+unlock export --level text --out "$work/t" >/dev/null 2>&1; grep -qr Promemoria "$work/t"; check $? "text export"
+before=$(unlock list --level text 2>/dev/null | wc -l); "$bin" run --no-ocr --interval 0.5 --count 3 >"$work/log" 2>&1
+[ "$(unlock list --level text 2>/dev/null | wc -l)" = "$before" ]; check $? "--no-ocr"
+
 # The recorder must not fill the archive with its own output.
 before=$(total)
 timeout 60 foot sh -c "seq 1 100; '$bin' run --interval 0.5 --count 12 >/dev/tty 2>&1" >/dev/null 2>&1

@@ -13,6 +13,7 @@ use wayrecall_core::account::Account;
 use wayrecall_core::manifest::Entry;
 use wayrecall_core::pack::Level;
 use wayrecall_core::store::{Found, NewStore, Problem, Reader, Recorder, Store};
+use wayrecall_index::{Hit, Index};
 
 use crate::prompt::{self, Terminal};
 
@@ -336,6 +337,146 @@ pub fn list(location: &Location, unlock: &Unlock, period: &Period) -> Result<()>
     Ok(())
 }
 
+#[derive(Args)]
+pub struct Search {
+    /// Words that were on the screen together; "quoted" ones in that order.
+    /// Each matches from its beginning, whatever the accents.
+    #[arg(required = true)]
+    words: Vec<String>,
+    /// Newest moments to show.
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+    /// Local day or time to search from; everything by default.
+    #[arg(long)]
+    from: Option<String>,
+    /// Up to this time, or to the end of this day.
+    #[arg(long)]
+    to: Option<String>,
+    /// Also save the picture of each moment here, as plain files.
+    #[arg(long, value_name = "DIR")]
+    export: Option<PathBuf>,
+}
+
+/// Text from the screen is whatever was there: it must not control the
+/// terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let hidden = c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+            if hidden {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// The words as typed: the shell took the quotes of "two words".
+fn query(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| {
+            if w.contains(char::is_whitespace) && !w.contains('"') {
+                format!("\"{w}\"")
+            } else {
+                w.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn search(location: &Location, unlock: &Unlock, search: &Search) -> Result<()> {
+    let from = match &search.from {
+        Some(text) => u64::try_from(parse_when(text)?.0.as_millisecond())?,
+        None => 0,
+    };
+    let to = match &search.to {
+        Some(text) => u64::try_from(parse_when(text)?.1.as_millisecond())?,
+        None => u64::MAX,
+    };
+    let store = location.open()?;
+    let account = unlock.account(&store)?;
+    let reader = Reader::unlock(&store, &account)?;
+    let key = account.index_key()?;
+    let mut index = Index::open(&store.index_path(), &key)?;
+    let since = store.retention()?.start(Level::Text, crate::now_ms()?);
+    index.expire(since)?;
+    let (_, problems) = index.update(&reader, since)?;
+    let hits = index.search(&query(&search.words), from, to, search.limit)?;
+    for hit in &hits {
+        let (first, last) = (local(hit.first)?, local(hit.last)?);
+        let until = match (hit.first == hit.last, first.date() == last.date()) {
+            (true, _) => String::new(),
+            (_, true) => format!(" - {}", last.strftime("%T")),
+            _ => format!(" - {}", last.strftime("%F %T")),
+        };
+        println!(
+            "{}{until}  {}",
+            first.strftime("%F %T"),
+            printable(&hit.source)
+        );
+        for line in &hit.lines {
+            println!("    {}", printable(line));
+        }
+    }
+    eprintln!("{} moments", hits.len());
+    if !store.open_packs()?.is_empty() {
+        eprintln!("the 10 minutes being recorded are not searched yet");
+    }
+    if let Some(out) = &search.export {
+        export_hits(&reader, &hits, out)?;
+    }
+    report(&problems);
+    ensure!(problems.is_empty(), "{} unreadable packs", problems.len());
+    Ok(())
+}
+
+/// A reduced picture may be up to this much older than the moment.
+const THIN_MARGIN_MS: u64 = 10 * 60 * 1000;
+
+fn export_hits(reader: &Reader, hits: &[Hit], out: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(out)?;
+    let mut saved = 0;
+    for hit in hits {
+        let (found, _) = reader.find(hit.first.saturating_sub(THIN_MARGIN_MS), hit.last + 1);
+        let on_screen = |level| {
+            found.iter().filter(move |f| {
+                f.entry.level == level
+                    && f.info.source == hit.source
+                    && f.entry.device.to_string() == hit.device
+            })
+        };
+        // The full picture the text was read from, while it is kept; then
+        // the reduced one closest to it.
+        let picture = on_screen(Level::Full)
+            .find(|f| f.info.unix_ms >= hit.first)
+            .or_else(|| on_screen(Level::Thin).find(|f| f.info.unix_ms >= hit.first))
+            .or_else(|| on_screen(Level::Thin).next_back());
+        match picture.map(|f| Ok::<_, anyhow::Error>((file_name(f)?, reader.read(f)?))) {
+            Some(Ok((name, record))) => {
+                crate::write_private(out, &name, &record.data)?;
+                saved += 1;
+            }
+            Some(Err(e)) => eprintln!("{}: {e:#}", local(hit.first)?.strftime("%F %T")),
+            None => eprintln!(
+                "{}: no picture any more",
+                local(hit.first)?.strftime("%F %T")
+            ),
+        }
+    }
+    eprintln!(
+        "{saved} pictures in {}, NOT encrypted: delete them when done",
+        out.display()
+    );
+    Ok(())
+}
+
 pub fn export(location: &Location, unlock: &Unlock, period: &Period, out: &Path) -> Result<()> {
     let (from, to) = period.bounds()?;
     let store = location.open()?;
@@ -351,8 +492,21 @@ pub fn export(location: &Location, unlock: &Unlock, period: &Period, out: &Path)
     for f in &found {
         match reader.read(f) {
             Ok(record) => {
-                crate::write_private(out, &file_name(f)?, &record.data)?;
-                saved += 1;
+                let data = if f.info.media == wayrecall_core::text::MEDIA {
+                    plain_text(&record.data)
+                } else {
+                    Ok(record.data.to_vec())
+                };
+                match data {
+                    Ok(data) => {
+                        crate::write_private(out, &file_name(f)?, &data)?;
+                        saved += 1;
+                    }
+                    Err(e) => problems.push(Problem {
+                        entry: f.entry.clone(),
+                        what: format!("{e:#}"),
+                    }),
+                }
             }
             Err(e) => problems.push(Problem {
                 entry: f.entry.clone(),
@@ -373,10 +527,19 @@ pub fn export(location: &Location, unlock: &Unlock, period: &Period, out: &Path)
     Ok(())
 }
 
+fn plain_text(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = String::new();
+    for line in wayrecall_core::text::decode(data)? {
+        out.push_str(&line.text);
+        out.push('\n');
+    }
+    Ok(out.into_bytes())
+}
+
 fn file_name(f: &Found) -> Result<String> {
     let extension = match f.info.media.as_str() {
         "image/jpeg" => "jpg",
-        "text/plain" => "txt",
+        "text/plain" | wayrecall_core::text::MEDIA => "txt",
         _ => "bin",
     };
     Ok(format!(

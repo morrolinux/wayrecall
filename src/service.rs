@@ -22,6 +22,9 @@ pub enum Action {
         /// Seconds between screenshots.
         #[arg(long, default_value_t = 5.0)]
         interval: f64,
+        /// Do not read the text on the screen.
+        #[arg(long)]
+        no_ocr: bool,
     },
     /// Stop it and remove it. The archive is not touched.
     Remove,
@@ -69,7 +72,7 @@ fn quote(path: &Path) -> Result<String> {
     Ok(out)
 }
 
-fn unit(exe: &Path, archive: &Path, interval: f64) -> Result<String> {
+fn unit(exe: &Path, archive: &Path, interval: f64, no_ocr: bool) -> Result<String> {
     Ok(format!(
         "[Unit]\n\
          Description=Wayrecall screen recorder\n\
@@ -81,7 +84,7 @@ fn unit(exe: &Path, archive: &Path, interval: f64) -> Result<String> {
          \n\
          [Service]\n\
          Type=exec\n\
-         ExecStart={} --archive {} run --interval {interval}\n\
+         ExecStart={} --archive {} run --interval {interval}{}\n\
          Environment={MARK}=1\n\
          Restart=on-failure\n\
          RestartSec=10\n\
@@ -100,6 +103,7 @@ fn unit(exe: &Path, archive: &Path, interval: f64) -> Result<String> {
          WantedBy=graphical-session.target\n",
         quote(exe)?,
         quote(archive)?,
+        if no_ocr { " --no-ocr" } else { "" },
     ))
 }
 
@@ -120,7 +124,7 @@ fn write(path: &Path, text: &str) -> Result<()> {
 
 pub fn run(action: &Action, location: &Location) -> Result<()> {
     match action {
-        Action::Install { interval } => install(location, *interval),
+        Action::Install { interval, no_ocr } => install(location, *interval, *no_ocr),
         Action::Remove => {
             ensure!(unit_path()?.exists(), "the service is not installed");
             systemctl(&["disable", "--now", UNIT])?;
@@ -149,7 +153,7 @@ pub fn run(action: &Action, location: &Location) -> Result<()> {
     }
 }
 
-fn install(location: &Location, interval: f64) -> Result<()> {
+fn install(location: &Location, interval: f64, no_ocr: bool) -> Result<()> {
     ensure!(
         interval.is_finite() && interval > 0.0,
         "the interval must be positive"
@@ -163,7 +167,10 @@ fn install(location: &Location, interval: f64) -> Result<()> {
             exe.display()
         );
     }
-    write(&unit_path()?, &unit(&exe, &location.path()?, interval)?)?;
+    write(
+        &unit_path()?,
+        &unit(&exe, &location.path()?, interval, no_ocr)?,
+    )?;
     write(
         &desktop_path()?,
         &format!(
@@ -229,11 +236,23 @@ mod tests {
 
     #[test]
     fn unit_paths_are_quoted() {
-        let text = unit(Path::new("/a b/50%/$x/\"q\"/w"), Path::new("/data"), 5.0).unwrap();
+        let text = unit(
+            Path::new("/a b/50%/$x/\"q\"/w"),
+            Path::new("/data"),
+            5.0,
+            false,
+        )
+        .unwrap();
         assert!(text.contains(
             "ExecStart=\"/a b/50%%/$$x/\\\"q\\\"/w\" --archive \"/data\" run --interval 5\n"
         ));
         assert!(text.contains("RestartPreventExitStatus=3\n"));
-        assert!(unit(Path::new("/a\nExecStart=/evil"), Path::new("/d"), 5.0).is_err());
+        assert!(unit(
+            Path::new("/a\nExecStart=/evil"),
+            Path::new("/d"),
+            5.0,
+            false
+        )
+        .is_err());
     }
 }

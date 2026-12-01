@@ -247,7 +247,8 @@ Versioni lette da crates.io e dal changelog di age il 1 dicembre 2026:
 | Passphrase | `argon2` 0.6.0 | |
 | Firme | `ed25519-dalek` 3.0.0 | |
 | Derivazione, hash | `hkdf` 0.13.0, `blake3` 1.8.9 | |
-| Indice | `rusqlite` 0.43.0 | ha `bundled-sqlcipher` |
+| Indice | `rusqlite` 0.43.0 | `bundled-sqlcipher`, richiede OpenSSL 3 di sistema |
+| OCR | `ort` 2.0.0-rc.15, modelli PP-OCRv6 tiny | ONNX Runtime precompilato; isolato in `crates/ocr/src/engine.rs` |
 | Portachiavi | `secret-service` 6.0.0 | |
 | TPM (non prioritario) | `tss-esapi` 7.7.0, o credenziali systemd | l'accesso diretto richiede di solito il gruppo `tss`, che su questo PC l'utente non ha: da provare la via systemd |
 

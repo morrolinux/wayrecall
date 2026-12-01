@@ -102,6 +102,12 @@ impl Account {
         })
     }
 
+    /// Key of the search index. It only protects a copy of the archive, so it
+    /// may change without losing anything.
+    pub fn index_key(&self) -> Result<Zeroizing<[u8; 32]>> {
+        crypt::derive(&*self.secret, "index")
+    }
+
     pub fn public(&self) -> AccountPublic {
         AccountPublic {
             v: VERSION,

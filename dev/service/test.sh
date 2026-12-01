@@ -44,6 +44,11 @@ sleep 12; ! active; check $? "stays stopped"
 "$bin" service status | grep -q 'active (running)'; check $? "status"
 printf '%s\n' "$pass" | "$bin" verify --deep >log 2>&1; check $? "verify after the crash"
 
+# Text is read by the service too, without network.
+LC_ALL=C.UTF-8 foot -f 'DejaVu Sans Mono:size=14' sh -c "printf 'Documento riservato 4711\\n'; sleep 20" >/dev/null 2>&1 & f=$!; sleep 8; kill $f; "$bin" service stop
+printf '%s\n' "$pass" | "$bin" search riservato 4711 >log 2>&1; grep -q 'riservato' log; check $? "its text is found ($(grep -m1 riservato log | tr -s ' '))"
+! journalctl --user -u wayrecall --no-pager | grep -q 'text will not be read'; check $? "no reading errors"
+
 # A final error is not retried, and is announced.
 "$bin" service stop; mv $arch moved; dbus-monitor --session "interface='org.freedesktop.Notifications'" >mon 2>&1 & m=$!; sleep .5
 "$bin" service start; sleep 14
