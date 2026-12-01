@@ -108,6 +108,8 @@ Un pacchetto raccoglie i record di una fascia di tempo fissa (10 minuti), uno pe
 
 Tutti i valori sono configurabili. La retention vale **ovunque**: server, cartella locale, indici e miniature in cache. `thin` serve a conservare una traccia visiva dopo la scadenza di `full`, per la stessa durata del testo.
 
+Deduplicazione di `full`: un fotogramma identico si salva di nuovo solo ogni 5 minuti o a nuova fascia; un cambiamento fino allo 0,5% dei blocchi (cursore, orologio) al massimo ogni 30 secondi, confrontando sempre con l'ultimo salvato. `thin`: lato lungo fino a 1280 pixel, qualità 60, solo se è cambiato qualcosa o ogni 10 minuti.
+
 I livelli nascono **alla registrazione**: dopo, per creare le versioni ridotte servirebbe la chiave di lettura. La retention diventa così una semplice cancellazione di file, possibile senza chiavi.
 
 - I record si scrivono uno alla volta: un arresto improvviso perde solo quello in corso.

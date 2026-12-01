@@ -17,9 +17,9 @@ WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c "$wo
 for _ in $(seq 100); do WAYLAND_DISPLAY=$(ls "$XDG_RUNTIME_DIR" | grep -m1 -E '^wayland-[0-9]+$') && break; sleep .1; done
 export WAYLAND_DISPLAY; sleep 2
 arch=$XDG_DATA_HOME/wayrecall
-run() { "$bin" run --interval 0.3 "$@" >"$work/log" 2>&1; }
+run() { "$bin" run --keep-all --interval 0.3 "$@" >"$work/log" 2>&1; }
 unlock() { printf '%s\n' "$pass" | "$bin" "$@"; }
-total() { unlock list --from 2020-01-01 --to 2099-01-01 2>/dev/null | wc -l; }
+total() { unlock list --level full --from 2020-01-01 --to 2099-01-01 2>/dev/null | wc -l; }
 
 "$bin" shot >"$work/log" 2>&1; [ $? = 1 ] && grep -q 'wayrecall init' "$work/log"; check $? "no archive: says to run init"
 "$bin" init </dev/null >"$work/log" 2>&1; [ $? = 1 ] && [ ! -e "$arch" ]; check $? "init without a terminal creates nothing"
@@ -32,7 +32,7 @@ python3 -I "$here/pty-init.py" - "$bin" init >/dev/null 2>&1; [ $? != 0 ]; check
 run --count 4; check $? "run into the archive"
 [ "$(total)" = 4 ]; check $? "four records listed"
 grim "$work/ref.png"; unlock export --out "$work/x" >/dev/null 2>&1; check $? "export today"
-f=$(ls "$work/x"/*.jpg | head -1)
+f=$(ls "$work/x"/*-full.jpg | head -1); t=$(ls "$work/x"/*-thin.jpg | head -1)
 python3 -I - "$f" "$work/ref.png" <<'P'
 import sys
 from PIL import Image, ImageChops, ImageStat
@@ -41,22 +41,46 @@ d = sum(ImageStat.Stat(ImageChops.difference(a, b)).mean) / 3 if a.size == b.siz
 print('diff %.2f' % d); sys.exit(d >= 3)
 P
 check $? "exported picture is the screen"
+[ "$(ls "$work/x"/*-thin.jpg | wc -l)" = 1 ]; check $? "one reduced picture in a minute"
+# 800x600 is below the limit: same size, lower quality.
+[ "$(python3 -I -c 'import sys; from PIL import Image; print(*Image.open(sys.argv[1]).size)' "$t")" = "800 600" ] && [ "$(stat -c %s "$t")" -lt "$(stat -c %s "$f")" ]; check $? "reduced picture"
 [ "$(stat -c %a "$work/x")$(stat -c %a "$f")" = 700600 ]; check $? "exported files are private"
 # JPEGs start with ff d8 ff e0; nothing like that may be in the archive.
 ! grep -rqaP '\xff\xd8\xff\xe0..JFIF' "$arch"; check $? "no plain picture in the archive"
 grep -qaP '\xff\xd8\xff\xe0..JFIF' "$f"; check $? "control: the search finds a plain picture"
 
 (pass="abacus abacus abacus abacus abacus abacus abacus"; unlock list) >"$work/log" 2>&1; [ $? = 1 ] && ! grep -q HEADLESS "$work/log"; check $? "wrong passphrase"
-printf '%s\n' "$recovery" | "$bin" list --recovery >"$work/log" 2>&1 && [ "$(grep -c HEADLESS "$work/log")" = 4 ]; check $? "recovery key"
+printf '%s\n' "$recovery" | "$bin" list --level full --recovery >"$work/log" 2>&1 && [ "$(grep -c HEADLESS "$work/log")" = 4 ]; check $? "recovery key"
 "$bin" verify >"$work/log" && unlock verify --deep >"$work/log"; check $? "verify"
 
 # Stopped politely: nothing left open. Killed: repaired at the next start.
 for sig in TERM INT HUP; do
-  "$bin" run --interval 0.3 >"$work/log" 2>&1 & p=$!; sleep 1.5; kill -$sig $p; wait $p; rc=$?
+  "$bin" run --keep-all --interval 0.3 >"$work/log" 2>&1 & p=$!; sleep 1.5; kill -$sig $p; wait $p; rc=$?
   [ $rc = 0 ] && [ -z "$(ls "$arch/open")" ]; check $? "SIG$sig closes the pack (rc=$rc)"
 done
+# Unchanged pictures are left out, changes are kept.
+before=$(total); thin() { unlock list --level thin --from 2020-01-01 --to 2099-01-01 2>/dev/null | wc -l; }; tb=$(thin)
+"$bin" run --interval 0.3 --count 14 >"$work/log" 2>&1 & p=$!; sleep 1.8
+export SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock); swaymsg -q "output * bg #204080 solid_color"; wait $p; check $? "run with deduplication"
+n=$(($(total) - before)); u=$(grep -c unchanged "$work/log")
+# The background may change in two steps.
+[ $n -ge 2 ] && [ $n -le 4 ] && [ $((u + n)) = 14 ]; check $? "14 pictures, $n kept, $u unchanged"
+[ $(($(thin) - tb)) = 1 ]; check $? "one reduced picture"
+grim "$work/ref.png"; rm -rf "$work/y"; unlock export --level full --out "$work/y" >/dev/null 2>&1
+python3 -I - "$(ls "$work/y"/* | tail -1)" "$work/ref.png" <<'P'
+import sys
+from PIL import Image, ImageChops, ImageStat
+a, b = (Image.open(p).convert('RGB') for p in sys.argv[1:])
+sys.exit(sum(ImageStat.Stat(ImageChops.difference(a, b)).mean) / 3 >= 3)
+P
+check $? "the last picture kept is the current screen"
+"$bin" run --interval 0.3 >"$work/log" 2>&1 & p=$!; sleep 1; "$bin" retention --apply >"$work/two" 2>&1; rc=$?; kill $p; wait $p
+[ $rc = 1 ] && grep -q 'applies it by itself' "$work/two"; check $? "retention is not applied under a running recorder"
+"$bin" retention --full 7 --text forever >/dev/null && "$bin" retention >"$work/log" && grep -qx 'full: 7 days' "$work/log" && grep -qx 'text: forever' "$work/log" && grep -qx 'thin: 90 days' "$work/log"; check $? "retention settings"
+! "$bin" retention --full 0 >/dev/null 2>&1 && ! "$bin" retention --full x >/dev/null 2>&1; check $? "bad retention is refused"
+now=$(total); "$bin" retention --apply | grep -q '^0 packs deleted' && [ "$(total)" = "$now" ]; check $? "nothing recent is deleted"
 before=$(total)
-"$bin" run --interval 0.3 >"$work/log" 2>&1 & p=$!; sleep 1.5
+"$bin" run --keep-all --interval 0.3 >"$work/log" 2>&1 & p=$!; sleep 1.5
 "$bin" run >"$work/two" 2>&1; [ $? = 1 ] && grep -q already "$work/two"; check $? "a second recorder is refused"
 [ "$(total)" = "$before" ]; check $? "readable while recording"
 sleep 1; kill -KILL $p; wait $p 2>/dev/null; n=$(grep -c '^HEADLESS-1 [0-9]' "$work/log")
@@ -77,11 +101,11 @@ cp "$work/saved" "$p"
 if [ -d /small ]; then
   cp -r "$arch" /small/w; need=$(df --output=avail -k /small | tail -1)
   head -c $(((need - 120) * 1024)) /dev/urandom >/small/fill
-  timeout 20 "$bin" --archive /small/w run --interval 0.1 --count 60 >"$work/log" 2>&1; rc=$?
+  timeout 20 "$bin" --archive /small/w run --keep-all --interval 0.1 --count 60 >"$work/log" 2>&1; rc=$?
   grep -q 'No space' "$work/log"; check $? "full disk is reported (rc=$rc)"
   n=$(grep -c '^HEADLESS-1 [0-9]' "$work/log"); rm /small/fill
-  timeout 20 "$bin" --archive /small/w run --interval 0.1 --count 1 >"$work/log" 2>&1; check $? "works again with space"
-  got=$(unlock --archive /small/w list --from 2020-01-01 --to 2099-01-01 2>/dev/null | wc -l)
+  timeout 20 "$bin" --archive /small/w run --keep-all --interval 0.1 --count 1 >"$work/log" 2>&1; check $? "works again with space"
+  got=$(unlock --archive /small/w list --level full --from 2020-01-01 --to 2099-01-01 2>/dev/null | wc -l)
   [ "$got" = $((after + n + 1)) ]; check $? "a full disk loses only what did not fit ($after + $n + 1 = $got)"
   unlock --archive /small/w verify --deep >"$work/log" 2>&1; check $? "verify after a full disk"
 else echo "skip full disk: no /small"; fi

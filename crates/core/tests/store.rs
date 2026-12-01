@@ -271,3 +271,78 @@ fn changing_the_passphrase_takes_effect_on_commit() {
     new.commit().unwrap();
     assert!(store.sealed_account().unwrap().unlock(&passphrase).is_ok());
 }
+
+const DAY: u64 = 86_400_000;
+
+fn add_level(r: &mut Recorder, level: Level, unix_ms: u64, text: &str) {
+    let info = Info {
+        unix_ms,
+        media: "text/plain".into(),
+        source: "eDP-1".into(),
+    };
+    r.record(level, info, text.as_bytes()).unwrap();
+}
+
+#[test]
+fn retention_deletes_only_what_is_old_enough() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    for day in 0..8 {
+        add_level(&mut r, Level::Full, T + day * DAY, &format!("f{day}"));
+        add_level(&mut r, Level::Text, T + day * DAY, &format!("t{day}"));
+    }
+    r.finish().unwrap();
+    // On day 7 (10:00), 5 days back is day 2, which is still kept.
+    let mut r = case.recorder();
+    assert_eq!(r.expire(T + 7 * DAY).unwrap().len(), 2);
+    assert_eq!(r.expire(T + 7 * DAY).unwrap().len(), 0);
+    r.finish().unwrap();
+    let left = case.texts();
+    assert_eq!(left.len(), 14, "{left:?}");
+    assert!(
+        !left.contains(&"f1".into()) && left.contains(&"f2".into()) && left.contains(&"t0".into())
+    );
+    // Expired is not damaged, and stays so if the retention grows again.
+    let store = case.store();
+    assert!(store.verify().unwrap().is_empty());
+    let mut longer = store.retention().unwrap();
+    longer.set(Level::Full, None).unwrap();
+    store.set_retention(&longer).unwrap();
+    assert!(store.verify().unwrap().is_empty());
+    assert_eq!(
+        case.recorder().expire(T + 300 * DAY).unwrap().len(),
+        8,
+        "only text is due"
+    );
+    assert_eq!(case.texts().len(), 6);
+    // A pack lost by accident is still noticed.
+    fs::remove_file(&case.packs()[0]).unwrap();
+    assert_eq!(store.verify().unwrap().len(), 1);
+}
+
+#[test]
+fn retention_never_deletes_by_mistake() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    add(&mut r, T, "a");
+    r.finish().unwrap();
+    let mut r = case.recorder();
+    // A clock at the epoch, or behind the recordings.
+    assert!(r.expire(0).unwrap().is_empty());
+    assert!(r.expire(T - 400 * DAY).unwrap().is_empty());
+    // Damaged settings are not the defaults.
+    fs::write(case.base.join("retention.json"), b"damaged").unwrap();
+    assert!(r.expire(T + 400 * DAY).is_err());
+    fs::write(
+        case.base.join("retention.json"),
+        br#"{"v":1,"days":{"text":0}}"#,
+    )
+    .unwrap();
+    assert!(r.expire(T + 400 * DAY).is_err());
+    fs::remove_file(case.base.join("retention.json")).unwrap();
+    // Files that are not in the manifest are left alone.
+    let stranger = case.base.join("packs/notes.pack");
+    fs::write(&stranger, b"mine").unwrap();
+    assert_eq!(r.expire(T + 400 * DAY).unwrap().len(), 1);
+    assert!(stranger.exists());
+}

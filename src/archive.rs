@@ -10,7 +10,9 @@ use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use wayrecall_core::account::Account;
-use wayrecall_core::store::{Found, NewStore, Problem, Reader, Store};
+use wayrecall_core::manifest::Entry;
+use wayrecall_core::pack::Level;
+use wayrecall_core::store::{Found, NewStore, Problem, Reader, Recorder, Store};
 
 use crate::prompt::{self, Terminal};
 
@@ -58,6 +60,86 @@ impl Unlock {
 }
 
 #[derive(Args)]
+pub struct RetentionChange {
+    /// Days to keep full pictures, or "forever".
+    #[arg(long, value_parser = days)]
+    full: Option<Days>,
+    /// Days to keep reduced pictures.
+    #[arg(long, value_parser = days)]
+    thin: Option<Days>,
+    #[arg(long, value_parser = days)]
+    audio: Option<Days>,
+    #[arg(long, value_parser = days)]
+    text: Option<Days>,
+    /// Delete now what is past its time, instead of at the next recording.
+    #[arg(long)]
+    apply: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Days(Option<u32>);
+
+fn days(text: &str) -> Result<Days> {
+    if text == "forever" {
+        return Ok(Days(None));
+    }
+    let days = text.parse().context("a number of days, or \"forever\"")?;
+    ensure!(days > 0, "keep at least one day");
+    Ok(Days(Some(days)))
+}
+
+pub fn retention(location: &Location, change: &RetentionChange) -> Result<()> {
+    let store = location.open()?;
+    let mut retention = store.retention()?;
+    let changes = [
+        (Level::Full, change.full),
+        (Level::Thin, change.thin),
+        (Level::Audio, change.audio),
+        (Level::Text, change.text),
+    ];
+    for (level, days) in changes {
+        if let Some(Days(days)) = days {
+            retention.set(level, days)?;
+        }
+    }
+    if changes.iter().any(|(_, days)| days.is_some()) {
+        store.set_retention(&retention)?;
+    }
+    for level in Level::ALL {
+        match retention.days(level) {
+            Some(days) => println!("{}: {days} days", level.name()),
+            None => println!("{}: forever", level.name()),
+        }
+    }
+    let now = crate::now_ms()?;
+    if change.apply {
+        let (mut recorder, notes) =
+            Recorder::open(store).context("a running recorder applies it by itself")?;
+        for note in notes {
+            eprintln!("{note}");
+        }
+        let old = recorder.expire(now)?;
+        recorder.finish()?;
+        println!("{} packs deleted, {}", old.len(), mib(&old));
+    } else {
+        let old = store.to_expire(&retention, now)?;
+        if !old.is_empty() {
+            println!(
+                "{} packs past their time, {}: deleted at the next recording, or with --apply",
+                old.len(),
+                mib(&old)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn mib(entries: &[Entry]) -> String {
+    let bytes: u64 = entries.iter().map(|e| e.len).sum();
+    format!("{:.1} MiB", bytes as f64 / 1_048_576.0)
+}
+
+#[derive(Args)]
 pub struct Period {
     /// Local day (YYYY-MM-DD) or time (YYYY-MM-DDTHH:MM); today by default.
     #[arg(long)]
@@ -66,6 +148,16 @@ pub struct Period {
     /// of --from, or until now if that is a time.
     #[arg(long)]
     to: Option<String>,
+    /// Only this level: full, thin, audio or text.
+    #[arg(long, value_parser = level)]
+    level: Option<Level>,
+}
+
+fn level(text: &str) -> Result<Level> {
+    Level::ALL
+        .into_iter()
+        .find(|l| l.name() == text)
+        .context("one of: full, thin, audio, text")
 }
 
 /// Start and end of what the text means: a whole day, or an instant.
@@ -152,15 +244,26 @@ pub fn status(location: &Location) -> Result<()> {
     let path = location.path()?;
     let store = location.open()?;
     println!("archive: {}", path.display());
+    let expired = store.expired()?;
     for device in store.devices()? {
         let entries = store.entries(&device)?;
-        let bytes: u64 = entries.iter().map(|e| e.len).sum();
-        println!(
-            "device {}: {} packs, {:.1} MiB",
-            device.id,
-            entries.len(),
-            bytes as f64 / 1_048_576.0
-        );
+        println!("device {}", device.id);
+        for level in Level::ALL {
+            let (kept, gone): (Vec<Entry>, Vec<Entry>) = entries
+                .iter()
+                .filter(|e| e.level == level)
+                .cloned()
+                .partition(|e| !expired.covers(e));
+            if !kept.is_empty() || !gone.is_empty() {
+                println!(
+                    "  {}: {} packs, {}; {} expired",
+                    level.name(),
+                    kept.len(),
+                    mib(&kept),
+                    gone.len()
+                );
+            }
+        }
         if let (Some(first), Some(last)) = (
             entries.iter().map(|e| &e.day).min(),
             entries.iter().map(|e| &e.day).max(),
@@ -199,11 +302,13 @@ pub fn list(location: &Location, unlock: &Unlock, period: &Period) -> Result<()>
     let store = location.open()?;
     let account = unlock.account(&store)?;
     let reader = Reader::unlock(&store, &account)?;
-    let (found, problems) = reader.find(from, to);
+    let (mut found, problems) = reader.find(from, to);
+    found.retain(|f| period.level.is_none_or(|l| f.entry.level == l));
     for f in &found {
         println!(
-            "{}  {}  {}  {}",
+            "{}  {}  {}  {}  {}",
             local(f.info.unix_ms)?.strftime("%F %T%.3f"),
+            f.entry.level.name(),
             f.info.source,
             f.info.media,
             f.size().map_or("?".into(), |s| format!("{} KiB", s / 1024))
@@ -220,7 +325,8 @@ pub fn export(location: &Location, unlock: &Unlock, period: &Period, out: &Path)
     let store = location.open()?;
     let account = unlock.account(&store)?;
     let reader = Reader::unlock(&store, &account)?;
-    let (found, mut problems) = reader.find(from, to);
+    let (mut found, mut problems) = reader.find(from, to);
+    found.retain(|f| period.level.is_none_or(|l| f.entry.level == l));
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -258,8 +364,9 @@ fn file_name(f: &Found) -> Result<String> {
         _ => "bin",
     };
     Ok(format!(
-        "{}-{}.{extension}",
+        "{}-{}-{}.{extension}",
         local(f.info.unix_ms)?.strftime("%Y%m%d-%H%M%S%.3f%z"),
-        crate::file_safe(&f.info.source)
+        crate::file_safe(&f.info.source),
+        f.entry.level.name()
     ))
 }

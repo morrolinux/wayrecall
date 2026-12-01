@@ -130,6 +130,7 @@ pub struct Log {
     file: File,
     chain: Vec<Signed>,
     entries: Vec<Entry>,
+    packs: HashSet<Id>,
     end: u64,
     broken: bool,
 }
@@ -157,6 +158,7 @@ impl Log {
         let dir = path.parent().context("no parent directory")?;
         File::open(dir)?.sync_all()?;
         Ok(Self {
+            packs: entries.iter().map(|e| e.pack).collect(),
             file,
             chain,
             entries,
@@ -181,7 +183,7 @@ impl Log {
     }
 
     pub fn contains(&self, pack: &Id) -> bool {
-        self.entries.iter().any(|e| e.pack == *pack)
+        self.packs.contains(pack)
     }
 
     /// Adds a closed pack. Adding it again, after a crash between closing the
@@ -231,6 +233,7 @@ impl Log {
         }
         self.end += line.len() as u64;
         self.chain.push(signed);
+        self.packs.insert(entry.pack);
         self.entries.push(entry);
         Ok(())
     }

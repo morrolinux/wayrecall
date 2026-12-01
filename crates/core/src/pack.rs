@@ -42,6 +42,19 @@ pub enum Level {
     Text,
 }
 
+impl Level {
+    pub const ALL: [Self; 4] = [Self::Full, Self::Thin, Self::Audio, Self::Text];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Thin => "thin",
+            Self::Audio => "audio",
+            Self::Text => "text",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Head {

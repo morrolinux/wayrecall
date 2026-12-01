@@ -1,6 +1,6 @@
 # wayrecall
 
-Private, local screen and audio memory for any Wayland desktop. **Current state: screen capture into an encrypted local archive, read back from the command line.** No audio, OCR, search, deduplication or retention yet: the archive only grows (about 1.8 GiB per 8 hours on one 1080p screen).
+Private, local screen and audio memory for any Wayland desktop. **Current state: screen capture into an encrypted local archive, read back from the command line.** Unchanged pictures are left out and old ones deleted. No audio, OCR or search yet.
 
 The encryption has had no external review. Design and threat model: `DESIGN.md`. Pictures are encrypted as they are taken, with a public key: recording never needs the passphrase and cannot read what it wrote. Losing both the passphrase and the recovery key makes the archive unreadable.
 
@@ -22,11 +22,16 @@ wayrecall run                           # every 5 seconds, until Ctrl+C
 wayrecall status                        # no passphrase needed
 wayrecall list                          # today; --from / --to for other periods
 wayrecall export --out DIR              # plain files, delete them when done
+wayrecall retention [--full DAYS] [--apply]   # defaults: full pictures 5 days, reduced 90
 wayrecall verify [--deep]               # --deep also decrypts everything
 wayrecall change-passphrase
 ```
 
 Reading commands ask for the passphrase (`--recovery` for the recovery key). What is being recorded can be read once its 10-minute slot is over or recording stops.
+
+A screen that did not change is stored again only every 5 minutes; a tiny change (a caret, a clock) at most every 30 seconds, so the last 30 seconds of tiny changes are lost when recording stops. `--keep-all` stores every full picture. A reduced picture is stored at most once a minute.
+
+Retention counts whole UTC days and is applied 5 minutes after recording starts, then hourly. It trusts the system clock: one set far ahead deletes everything listed as old. Deleted files are not overwritten on disk.
 
 For trying the capture: `wayrecall probe`, `wayrecall shot --dry-run`, and `--debug-plain DIR`, which writes plain, **not encrypted** JPEG files.
 

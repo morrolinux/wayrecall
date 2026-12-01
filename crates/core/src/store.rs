@@ -16,6 +16,7 @@ use crate::epoch::{Epoch, EpochReader};
 use crate::manifest::{self, Entry, Log};
 use crate::pack::{self, Item, Level, Part, Writer};
 use crate::record::{Info, Record};
+use crate::retention::{Expired, Retention};
 use crate::signed::Signed;
 use crate::{time, Id};
 
@@ -234,12 +235,58 @@ impl Store {
         manifest::load(&self.log_path(&device.id), device)
     }
 
+    /// The defaults, where none was set.
+    pub fn retention(&self) -> Result<Retention> {
+        let path = self.path("retention.json");
+        if !path.exists() {
+            return Ok(Retention::default());
+        }
+        // Damaged is not the same as absent: defaults would delete data.
+        let retention: Retention = read_json(&path)?;
+        retention.check()?;
+        Ok(retention)
+    }
+
+    /// Nothing is deleted until the recorder applies it.
+    pub fn set_retention(&self, retention: &Retention) -> Result<()> {
+        retention.check()?;
+        write_json(&self.path("retention.json"), retention)
+    }
+
+    pub fn expired(&self) -> Result<Expired> {
+        let path = self.path("expired.json");
+        if !path.exists() {
+            return Ok(Expired::default());
+        }
+        read_json(&path)
+    }
+
+    /// Packs the retention says to delete, as of now.
+    pub fn to_expire(&self, retention: &Retention, now_ms: u64) -> Result<Vec<Entry>> {
+        let mut old = Vec::new();
+        for device in self.devices()? {
+            for entry in self.entries(&device)? {
+                let expired = retention
+                    .cutoff(entry.level, now_ms)
+                    .is_some_and(|day| entry.day < day);
+                if expired && self.pack_path(&entry.pack).exists() {
+                    old.push(entry);
+                }
+            }
+        }
+        Ok(old)
+    }
+
     /// Checks every pack listed in the manifests, without any key.
     pub fn verify(&self) -> Result<Vec<Problem>> {
         let mut problems = Vec::new();
+        let expired = self.expired()?;
         for device in self.devices()? {
             for entry in self.entries(&device)? {
                 let path = self.pack_path(&entry.pack);
+                if expired.covers(&entry) && !path.exists() {
+                    continue;
+                }
                 let what = match pack::describe(&path) {
                     Ok(closed) if entry.matches(&closed) => continue,
                     Ok(_) => "differs from the manifest".into(),
@@ -427,6 +474,30 @@ impl Recorder {
         over.into_iter().try_for_each(|level| self.close(level))
     }
 
+    /// Deletes what is past its retention. The manifest keeps listing it.
+    pub fn expire(&mut self, now_ms: u64) -> Result<Vec<Entry>> {
+        let retention = self.store.retention()?;
+        let old = self.store.to_expire(&retention, now_ms)?;
+        let mut expired = self.store.expired()?;
+        let mut changed = false;
+        for entry in &old {
+            if let Some(day) = retention.cutoff(entry.level, now_ms) {
+                changed |= expired.advance(entry.level, &day);
+            }
+        }
+        // First, so that a crash in between does not look like damage.
+        if changed {
+            write_json(&self.store.path("expired.json"), &expired)?;
+        }
+        for entry in &old {
+            fs::remove_file(self.store.pack_path(&entry.pack))?;
+        }
+        if !old.is_empty() {
+            sync_dir(&self.store.path("packs"))?;
+        }
+        Ok(old)
+    }
+
     pub fn finish(mut self) -> Result<()> {
         let levels: Vec<Level> = self.open.keys().copied().collect();
         levels.into_iter().try_for_each(|level| self.close(level))
@@ -488,9 +559,12 @@ impl<'a> Reader<'a> {
             store.sealed_account()?.public == account.public(),
             "another account"
         );
+        let expired = store.expired()?;
         let mut devices = Vec::new();
         for device in store.devices()? {
-            let entries = store.entries(&device)?;
+            let mut entries = store.entries(&device)?;
+            // Deleted on purpose.
+            entries.retain(|e| !expired.covers(e) || store.pack_path(&e.pack).exists());
             let sealed: SealedReadKey = read_json(&store.path("device/read-key.json"))?;
             let reader = DeviceReader::unlock(&sealed, &device, account)?;
             let epochs = store

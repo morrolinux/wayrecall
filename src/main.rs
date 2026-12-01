@@ -1,5 +1,6 @@
 mod archive;
 mod capture;
+mod dedup;
 mod lock;
 mod prompt;
 
@@ -7,6 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +18,7 @@ use capture::pixels::RgbImage;
 use capture::wayland::Protocol;
 use capture::BackendChoice;
 use clap::{Args, Parser, Subcommand};
+use dedup::{Dedup, Fingerprint};
 use rustix::process::{setrlimit, Resource, Rlimit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -84,6 +87,11 @@ enum Command {
         #[arg(long)]
         deep: bool,
     },
+    /// Show or change how many days each level is kept.
+    Retention {
+        #[command(flatten)]
+        change: archive::RetentionChange,
+    },
     /// Replace the passphrase.
     ChangePassphrase {
         #[command(flatten)]
@@ -105,6 +113,9 @@ struct Options {
     /// the archive.
     #[arg(long, value_name = "DIR", conflicts_with = "dry_run")]
     debug_plain: Option<PathBuf>,
+    /// Store every picture, even when nothing changed.
+    #[arg(long)]
+    keep_all: bool,
     /// JPEG quality.
     #[arg(long, default_value_t = 85, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: u8,
@@ -146,6 +157,7 @@ fn main() -> Result<()> {
             out,
         } => archive::export(location, &unlock, &period, &out),
         Command::Verify { unlock, deep } => archive::verify(location, &unlock, deep),
+        Command::Retention { change } => archive::retention(location, &change),
         Command::ChangePassphrase { unlock } => archive::change_passphrase(location, &unlock),
     }
 }
@@ -154,7 +166,100 @@ fn main() -> Result<()> {
 enum Sink {
     Nowhere,
     Plain(PathBuf),
-    Archive(Box<Recorder>),
+    Archive(Box<ArchiveSink>),
+}
+
+struct ArchiveSink {
+    recorder: Recorder,
+    /// Absent with --keep-all.
+    full: Option<Dedup>,
+    thin: Dedup,
+    next_expiry: Instant,
+}
+
+/// Longest side of a reduced picture, and its JPEG quality.
+const THIN_SIDE: u32 = 1280;
+const THIN_QUALITY: u8 = 60;
+/// Deleting waits for the clock to be set after boot.
+const FIRST_EXPIRY: Duration = Duration::from_secs(5 * 60);
+const EXPIRY_EVERY: Duration = Duration::from_secs(60 * 60);
+
+impl ArchiveSink {
+    fn save(
+        &mut self,
+        unix_ms: u64,
+        output: &str,
+        image: &RgbImage,
+        quality: u8,
+    ) -> Result<String> {
+        let info = || Info {
+            unix_ms,
+            media: "image/jpeg".into(),
+            source: output.to_owned(),
+        };
+        let print = Rc::new(Fingerprint::of(image));
+        let mut done = "unchanged".to_owned();
+        if self
+            .full
+            .as_ref()
+            .is_none_or(|d| d.wants(output, &print, unix_ms))
+        {
+            let jpeg = encode(image, quality)?;
+            self.recorder.record(Level::Full, info(), &jpeg)?;
+            if let Some(dedup) = &mut self.full {
+                dedup.saved(output, print.clone(), unix_ms);
+            }
+            done = format!("{} KiB", jpeg.len() / 1024);
+        }
+        if self.thin.wants(output, &print, unix_ms) {
+            let jpeg = encode(&reduce(image)?, THIN_QUALITY)?;
+            self.recorder.record(Level::Thin, info(), &jpeg)?;
+            self.thin.saved(output, print, unix_ms);
+            done += &format!(", reduced {} KiB", jpeg.len() / 1024);
+        }
+        Ok(done)
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        let now = now_ms()?;
+        self.recorder.tick(now)?;
+        if Instant::now() >= self.next_expiry {
+            self.next_expiry = Instant::now() + EXPIRY_EVERY;
+            // Not a reason to stop recording.
+            match self.recorder.expire(now) {
+                Ok(old) if old.is_empty() => {}
+                Ok(old) => eprintln!("{} packs past their retention deleted", old.len()),
+                Err(e) => eprintln!("applying the retention: {e:#}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn paused(&mut self) {
+        if let Some(full) = &mut self.full {
+            full.reset();
+        }
+        self.thin.reset();
+    }
+}
+
+fn reduce(image: &RgbImage) -> Result<RgbImage> {
+    let side = image.width.max(image.height);
+    let view = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(
+        image.width,
+        image.height,
+        image.data.as_slice(),
+    )
+    .context("picture size")?;
+    let target = side.min(THIN_SIDE);
+    let scaled = |n: u32| (u64::from(n) * u64::from(target) / u64::from(side.max(1))).max(1) as u32;
+    let (width, height) = (scaled(image.width), scaled(image.height));
+    let small = image::imageops::thumbnail(&view, width, height);
+    Ok(RgbImage {
+        data: small.into_raw(),
+        width,
+        height,
+    })
 }
 
 impl Sink {
@@ -177,36 +282,48 @@ impl Sink {
         if plain_swap() {
             eprintln!("swap does not look encrypted: screenshots in memory may end up on disk");
         }
-        Ok(Self::Archive(Box::new(recorder)))
+        Ok(Self::Archive(Box::new(ArchiveSink {
+            recorder,
+            full: (!options.keep_all).then(|| Dedup::new(dedup::FULL)),
+            thin: Dedup::new(dedup::THIN),
+            next_expiry: Instant::now() + FIRST_EXPIRY,
+        })))
     }
 
-    fn save(&mut self, unix_ms: u64, output: &str, jpeg: &[u8]) -> Result<()> {
-        match self {
-            Self::Nowhere => Ok(()),
-            Self::Plain(dir) => {
-                write_private(dir, &format!("{unix_ms}-{}.jpg", file_safe(output)), jpeg)
-            }
-            Self::Archive(recorder) => {
-                let info = Info {
-                    unix_ms,
-                    media: "image/jpeg".into(),
-                    source: output.to_owned(),
-                };
-                recorder.record(Level::Full, info, jpeg)
-            }
+    /// Says what was done, for the log.
+    fn save(
+        &mut self,
+        unix_ms: u64,
+        output: &str,
+        image: &RgbImage,
+        quality: u8,
+    ) -> Result<String> {
+        if let Self::Archive(archive) = self {
+            return archive.save(unix_ms, output, image, quality);
+        }
+        let jpeg = encode(image, quality)?;
+        if let Self::Plain(dir) = self {
+            write_private(dir, &format!("{unix_ms}-{}.jpg", file_safe(output)), &jpeg)?;
+        }
+        Ok(format!("{} KiB", jpeg.len() / 1024))
+    }
+
+    fn paused(&mut self) {
+        if let Self::Archive(archive) = self {
+            archive.paused();
         }
     }
 
     fn tick(&mut self) -> Result<()> {
         match self {
-            Self::Archive(recorder) => recorder.tick(now_ms()?),
+            Self::Archive(archive) => archive.tick(),
             _ => Ok(()),
         }
     }
 
     fn finish(self) -> Result<()> {
         match self {
-            Self::Archive(recorder) => recorder.finish().context("closing the archive"),
+            Self::Archive(archive) => archive.recorder.finish().context("closing the archive"),
             _ => Ok(()),
         }
     }
@@ -318,6 +435,7 @@ fn capture_loop(
             if !paused {
                 eprintln!("screen locked, capture paused");
                 paused = true;
+                sink.paused();
             }
             if stop.wait_for_next(&mut next, interval) {
                 return Ok(());
@@ -347,13 +465,12 @@ fn capture_loop(
         let mut saved = 0;
         for shot in shots {
             let done = shot.result.and_then(|image| {
-                let jpeg = encode(&image, options.quality)?;
-                sink.save(stamp, &shot.output, &jpeg)?;
-                Ok((image.width, image.height, jpeg.len() / 1024))
+                let done = sink.save(stamp, &shot.output, &image, options.quality)?;
+                Ok(format!("{}x{} {done}", image.width, image.height))
             });
             match done {
-                Ok((width, height, kib)) => {
-                    println!("{} {width}x{height} {kib} KiB", shot.output);
+                Ok(done) => {
+                    println!("{} {done}", shot.output);
                     saved += 1;
                 }
                 Err(e) => eprintln!("{}: {e:#}", shot.output),
