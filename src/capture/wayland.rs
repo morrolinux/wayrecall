@@ -63,10 +63,14 @@ impl Globals {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OutputInfo {
     pub name: String,
     pub position: (i32, i32),
+    logical_size: (i32, i32),
+    /// Width, height and refresh rate.
+    mode: (i32, i32, i32),
+    transform: Transform,
 }
 
 struct Output {
@@ -75,6 +79,8 @@ struct Output {
     xdg: Option<ZxdgOutputV1>,
     name: Option<String>,
     position: (i32, i32),
+    logical_size: (i32, i32),
+    mode: (i32, i32, i32),
     transform: Transform,
 }
 
@@ -218,6 +224,9 @@ fn output_infos(state: &State) -> Vec<OutputInfo> {
         .map(|o| OutputInfo {
             name: o.label(),
             position: o.position,
+            logical_size: o.logical_size,
+            mode: o.mode,
+            transform: o.transform,
         })
         .collect()
 }
@@ -541,6 +550,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         xdg: None,
                         name: None,
                         position: (0, 0),
+                        logical_size: (0, 0),
+                        mode: (0, 0, 0),
                         transform: Transform::Normal,
                     }),
                     "zxdg_output_manager_v1" => {
@@ -594,6 +605,12 @@ impl Dispatch<wl_output::WlOutput, u32> for State {
         match event {
             wl_output::Event::Name { name } => output.name = Some(name),
             wl_output::Event::Geometry { transform: t, .. } => output.transform = transform(t),
+            wl_output::Event::Mode {
+                flags: WEnum::Value(flags),
+                width,
+                height,
+                refresh,
+            } if flags.contains(wl_output::Mode::Current) => output.mode = (width, height, refresh),
             _ => {}
         }
     }
@@ -613,6 +630,9 @@ impl Dispatch<ZxdgOutputV1, u32> for State {
         };
         match event {
             zxdg_output_v1::Event::LogicalPosition { x, y } => output.position = (x, y),
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                output.logical_size = (width, height)
+            }
             zxdg_output_v1::Event::Name { name } => output.name = Some(name),
             _ => {}
         }

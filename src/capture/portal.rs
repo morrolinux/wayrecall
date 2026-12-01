@@ -12,12 +12,13 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
+use futures_util::StreamExt;
 use pipewire as pw;
 use pw::spa;
 use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
@@ -33,6 +34,11 @@ use super::{wayland, Backend, Shot};
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(50);
+/// Time for the compositor to announce the new layout after ending a session.
+const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
+const CLOSE_GRACE: Duration = Duration::from_millis(300);
+const MAX_RESTARTS: usize = 6;
 
 struct StreamSpec {
     node: u32,
@@ -44,14 +50,42 @@ enum Command {
     Quit,
 }
 
-pub struct PortalBackend {
+/// One portal session and the thread reading its streams.
+struct Cast {
     commands: pw::channel::Sender<Command>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Screens matched by name; the rest cannot be told apart when unplugged.
+    screens: Vec<String>,
+    /// Screens unplugged since the cast started. Their stream stays open but
+    /// only holds an old picture, even once they are back.
+    gone: Vec<String>,
+    layout: Layout,
+    closed: Arc<Mutex<Closed>>,
+    watcher: tokio::task::JoinHandle<()>,
+    session: Arc<Session<Screencast>>,
     warmed_up: bool,
-    // Dropping the session's connection ends the cast.
-    _session: Session<Screencast>,
     _proxy: Screencast,
-    _runtime: tokio::runtime::Runtime,
+}
+
+pub struct PortalBackend {
+    cast: Option<Cast>,
+    runtime: tokio::runtime::Runtime,
+}
+
+/// Every screen's geometry, sorted by name.
+type Layout = Vec<wayland::OutputInfo>;
+
+fn current_layout() -> Result<Layout> {
+    let mut outputs = wayland::probe()?.outputs;
+    outputs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(outputs)
+}
+
+/// Whether the portal ended the session, and the layout right after that.
+enum Closed {
+    No,
+    Settling,
+    Yes(Option<Layout>),
 }
 
 fn token_path() -> Result<PathBuf> {
@@ -94,14 +128,14 @@ fn save_token(token: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-struct Cast {
+struct Started {
     proxy: Screencast,
     session: Session<Screencast>,
     fd: OwnedFd,
     streams: Vec<(u32, Option<(i32, i32)>)>,
 }
 
-async fn start_cast() -> Result<Cast> {
+async fn start_session() -> Result<Started> {
     let proxy = Screencast::new()
         .await
         .context("ScreenCast portal not available")?;
@@ -141,7 +175,7 @@ async fn start_cast() -> Result<Cast> {
     let fd = proxy
         .open_pipe_wire_remote(&session, Default::default())
         .await?;
-    Ok(Cast {
+    Ok(Started {
         proxy,
         session,
         fd,
@@ -150,8 +184,10 @@ async fn start_cast() -> Result<Cast> {
 }
 
 /// The portal does not give connector names, so match on logical position.
-fn name_streams(streams: &[(u32, Option<(i32, i32)>)]) -> Vec<StreamSpec> {
-    let outputs = wayland::probe().map(|g| g.outputs).unwrap_or_default();
+fn name_streams(
+    streams: &[(u32, Option<(i32, i32)>)],
+    outputs: &[wayland::OutputInfo],
+) -> Vec<StreamSpec> {
     streams
         .iter()
         .enumerate()
@@ -169,35 +205,82 @@ fn name_streams(streams: &[(u32, Option<(i32, i32)>)]) -> Vec<StreamSpec> {
         .collect()
 }
 
-impl PortalBackend {
-    pub fn open() -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()?;
-        let cast = runtime
-            .block_on(async { tokio::time::timeout(CONSENT_TIMEOUT, start_cast()).await })
+/// Records the end of the session as soon as it happens. The layout is read at
+/// that moment, because by the next capture it may have changed back.
+async fn watch_closed(
+    session: Arc<Session<Screencast>>,
+    closed: Arc<Mutex<Closed>>,
+    ready: tokio::sync::oneshot::Sender<()>,
+) {
+    let set = |value| *closed.lock().unwrap_or_else(|e| e.into_inner()) = value;
+    let Ok(signals) = session.receive_closed().await else {
+        return;
+    };
+    let mut signals = std::pin::pin!(signals);
+    let _ = ready.send(());
+    if signals.next().await.is_none() {
+        return;
+    }
+    set(Closed::Settling);
+    tokio::time::sleep(LAYOUT_SETTLE).await;
+    let layout = tokio::task::spawn_blocking(current_layout).await;
+    set(Closed::Yes(layout.ok().and_then(Result::ok)));
+}
+
+impl Cast {
+    fn start(runtime: &tokio::runtime::Runtime) -> Result<Self> {
+        let started = runtime
+            .block_on(async { tokio::time::timeout(CONSENT_TIMEOUT, start_session()).await })
             .context("no answer to the screen sharing dialog")??;
-        let specs = name_streams(&cast.streams);
+        let session = Arc::new(started.session);
+        let closed = Arc::new(Mutex::new(Closed::No));
+        let (ready, is_ready) = tokio::sync::oneshot::channel();
+        let watcher = runtime.spawn(watch_closed(session.clone(), closed.clone(), ready));
+        // An error means no signal will come; the streams still work.
+        let _ = runtime.block_on(is_ready);
+
+        let layout = current_layout()?;
+        let specs = name_streams(&started.streams, &layout);
+        let screens = specs
+            .iter()
+            .map(|s| s.output.clone())
+            .filter(|name| layout.iter().any(|o| o.name == *name))
+            .collect();
         let (commands, receiver) = pw::channel::channel();
-        let fd = cast.fd;
-        let (started, start_result) = mpsc::channel();
+        let fd = started.fd;
+        let (tx, start_result) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("pipewire".into())
             .spawn(move || {
-                if let Err(e) = pipewire_thread(fd, specs, receiver, &started) {
-                    let _ = started.send(Err(e));
+                if let Err(e) = pipewire_thread(fd, specs, receiver, &tx) {
+                    let _ = tx.send(Err(e));
                 }
             })?;
         start_result.recv().context("PipeWire thread died")??;
         Ok(Self {
             commands,
             thread: Some(thread),
+            screens,
+            gone: Vec::new(),
+            layout,
+            closed,
+            watcher,
+            session,
             warmed_up: false,
-            _session: cast.session,
-            _proxy: cast.proxy,
-            _runtime: runtime,
+            _proxy: started.proxy,
         })
+    }
+
+    fn stop(mut self, runtime: &tokio::runtime::Runtime) {
+        self.watcher.abort();
+        let _ = self.commands.send(Command::Quit);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        // Fails when the portal already closed it.
+        let _ = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), self.session.close()).await
+        });
     }
 
     fn sample(&self) -> Result<Vec<Shot>> {
@@ -208,13 +291,72 @@ impl PortalBackend {
         rx.recv_timeout(SAMPLE_TIMEOUT)
             .context("PipeWire thread did not answer")
     }
+
+    fn is_open(&self) -> bool {
+        matches!(
+            *self.closed.lock().unwrap_or_else(|e| e.into_inner()),
+            Closed::No
+        )
+    }
+
+    /// Whether the cast must be started again. Fails if it was stopped on
+    /// purpose: GNOME also ends it whenever a screen changes geometry, and an
+    /// unchanged layout is the only way to tell the two apart.
+    fn needs_restart(&mut self) -> Result<bool> {
+        while !self.is_open() {
+            if let Closed::Yes(layout) = &*self.closed.lock().unwrap_or_else(|e| e.into_inner()) {
+                let layout = layout.as_ref().context("the compositor is gone")?;
+                ensure!(
+                    *layout != self.layout,
+                    "screen sharing was stopped; start wayrecall again to resume"
+                );
+                return Ok(true);
+            }
+            std::thread::sleep(POLL);
+        }
+        let layout = current_layout()?;
+        let present = |name: &String| layout.iter().any(|o| o.name == *name);
+        for name in &self.screens {
+            if !present(name) && !self.gone.contains(name) {
+                self.gone.push(name.clone());
+            }
+        }
+        // With a screen still missing the token is refused and the dialog
+        // would show up, so wait until all of them are back.
+        Ok(!self.gone.is_empty() && self.screens.iter().all(present))
+    }
+
+    fn capture(&mut self) -> Result<Vec<Shot>> {
+        let mut shots = self.sample()?;
+        if !self.warmed_up {
+            let mut waited = Duration::ZERO;
+            while shots.iter().any(is_pending) && waited < FIRST_FRAME_TIMEOUT && self.is_open() {
+                std::thread::sleep(POLL);
+                waited += POLL;
+                shots = self.sample()?;
+            }
+            self.warmed_up = true;
+        }
+        shots.retain(|s| !self.gone.contains(&s.output));
+        Ok(shots)
+    }
+}
+
+impl PortalBackend {
+    pub fn open() -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let cast = Some(Cast::start(&runtime)?);
+        Ok(Self { cast, runtime })
+    }
 }
 
 impl Drop for PortalBackend {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Quit);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(cast) = self.cast.take() {
+            cast.stop(&self.runtime);
         }
     }
 }
@@ -229,19 +371,28 @@ impl Backend for PortalBackend {
     }
 
     fn capture(&mut self, only: &[String]) -> Result<Vec<Shot>> {
-        let mut shots = self.sample()?;
-        if !self.warmed_up {
-            let mut waited = Duration::ZERO;
-            let step = Duration::from_millis(50);
-            while shots.iter().any(is_pending) && waited < FIRST_FRAME_TIMEOUT {
-                std::thread::sleep(step);
-                waited += step;
-                shots = self.sample()?;
+        // The layout can change again while a cast is starting.
+        for _ in 0..MAX_RESTARTS {
+            let cast = self.cast.as_mut().context("screen sharing is not active")?;
+            if !cast.needs_restart()? {
+                let mut shots = cast.capture()?;
+                if shots.iter().any(|s| s.result.is_err()) {
+                    // The stream may stop just before the session is closed.
+                    std::thread::sleep(CLOSE_GRACE);
+                }
+                if cast.is_open() {
+                    shots.retain(|s| only.is_empty() || only.contains(&s.output));
+                    return Ok(shots);
+                }
+                continue;
             }
-            self.warmed_up = true;
+            eprintln!("screens changed, starting the capture again");
+            if let Some(cast) = self.cast.take() {
+                cast.stop(&self.runtime);
+            }
+            self.cast = Some(Cast::start(&self.runtime)?);
         }
-        shots.retain(|s| only.is_empty() || only.contains(&s.output));
-        Ok(shots)
+        Err(anyhow!("the screens keep changing, giving up"))
     }
 }
 

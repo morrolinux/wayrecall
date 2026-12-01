@@ -1081,6 +1081,7 @@ dependencies = [
  "anyhow",
  "ashpd",
  "clap",
+ "futures-util",
  "image",
  "pipewire",
  "rustix",

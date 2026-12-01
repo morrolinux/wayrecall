@@ -32,6 +32,9 @@ podman build -t wayrecall-dev -f dev/Containerfile dev
 dev/run cargo build --release
 dev/run cargo test
 dev/run dev/test-sway.sh     # headless end-to-end test, needs the release build
+
+podman build -t wayrecall-gnome -f dev/gnome/Containerfile dev/gnome
+IMAGE=wayrecall-gnome dev/run dev/gnome/test.sh   # same, on headless GNOME
 ```
 
 ## Tested
@@ -40,13 +43,19 @@ dev/run dev/test-sway.sh     # headless end-to-end test, needs the release build
 |---|---|---|---|
 | Sway 1.11 (headless, software rendering) | yes | yes | yes (xdpw 0.8.1, one screen) |
 | niri 26.04 (NVIDIA, 4 screens) | not exposed | yes | **fails**: niri only offers DMA-BUF |
-| GNOME, KDE Plasma, Hyprland, COSMIC | not tested | not tested | not tested |
+| GNOME 50.6 (headless, 2 screens, software rendering; Intel laptop, 1 screen) | not exposed | not exposed | yes |
+| KDE Plasma, Hyprland, COSMIC | not tested | not tested | not tested |
+
+The GNOME test answers the real consent dialog and covers two screens, restart without dialog, rotations, scaling, unplugging and replugging a screen, and stopping from the panel. On GNOME the first start shows a dialog: tick every screen and keep "Remember this selection" on.
 
 The Sway test covers all eight output transforms on each backend. Scaling, hotplug and powered-off screens are covered for `ext` and `wlr` only.
 
 ## Known limits
 
 - Portal streams need shared-memory buffers; a compositor offering only DMA-BUF (niri 26.04) fails.
-- If the user ends sharing, the portal backend reports errors but does not reconnect.
+- GNOME ends the portal session whenever a screen changes rotation or scale. Wayrecall restarts it with the restore token. If the session ends with an unchanged layout, it is taken as a deliberate stop and wayrecall exits.
+- Because of that, a stop made during a layout change is not recognised, and a session the compositor ends for another reason makes wayrecall exit.
+- If a screen is missing when the session restarts, the portal shows the dialog again.
+- A replugged screen is captured again only once every screen of the session is back.
 - Screens added after a portal session starts are not picked up.
 - Portal streams are named by logical position; ambiguous ones become `stream-N`.

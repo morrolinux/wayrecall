@@ -1,0 +1,8 @@
+# Headless GNOME for dev/gnome/test.sh. Fedora 44 ships GNOME 50.
+FROM registry.fedoraproject.org/fedora:44
+RUN dnf -y --setopt=install_weak_deps=False install \
+      gnome-shell mutter xdg-desktop-portal xdg-desktop-portal-gnome \
+      pipewire wireplumber dbus-daemon dbus-tools dbus-common \
+      python3-dbusmock python3-gobject python3-pillow at-spi2-core procps-ng \
+      mesa-dri-drivers glib2 gsettings-desktop-schemas adwaita-icon-theme google-noto-sans-fonts \
+  && dnf clean all
