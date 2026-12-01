@@ -12,7 +12,7 @@ The encryption has had no external review. Design and threat model: `DESIGN.md`.
 | `wlr` | wlr-screencopy-unstable-v1 | none |
 | `portal` | xdg-desktop-portal ScreenCast + PipeWire | dialog, then a restore token where supported |
 
-`auto` picks the first one available, in that order. No external program is run; the only non-base library needed is `libpipewire-0.3`.
+`auto` picks the first one available, in that order. No external program is run; the libraries needed are `libpipewire-0.3`, OpenSSL 3 (`libcrypto`), `libstdc++` and glibc 2.39 or later.
 
 ## Use
 

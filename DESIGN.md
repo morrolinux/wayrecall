@@ -39,6 +39,7 @@ Lo sblocco del singolo PC serve quindi **solo a leggere**. Registrazione e caric
 | Storage che cancella o nasconde dati | **non impedito**; rilevato dalla catena dei manifest se il buco è nel mezzo, o se il lettore ha già visto uno stato più recente |
 | Disco del PC rubato, spento | protetto dalla cifratura, se la chiave di lettura non è ricavabile dal disco (vedi 4.3) |
 | Malware con l'utente del PC, durante l'uso | **non protetto**: vede già lo schermo. Non ottiene la cronologia degli altri PC finché l'account resta bloccato |
+| Chi modifica i file della cartella locale (anche a PC spento) e poi la restituisce | **non protetto** per il futuro: può sostituire le chiavi pubbliche, e il daemon cifrerebbe verso le sue. Lo sblocco se ne accorge, ma dopo |
 | Malware presente mentre l'account è sbloccato | **non protetto**: legge tutto |
 | PC che registra compromesso | non rilegge lo storico. Può aggiungere dati falsi a proprio nome e, **se le credenziali S3 lo permettono, cancellare o sovrascrivere** ciò che c'è nel suo bucket (8.2) |
 | Passphrase rubata insieme al blocco cifrato dell'account | legge tutto, anche in futuro, finché non si ruota l'account |
@@ -61,7 +62,7 @@ firma account ──certifica──▶ firma PC ──firma──▶ manifest
 
 ### 4.1 Account
 - Segreto di 32 byte, generato una volta. È conservato solo cifrato, in due copie: sotto la passphrase e sotto la chiave di recupero.
-- Passphrase: 7 parole da una lista di 7776, circa 90 bit, sempre generata. Argon2id con parametri scritti nel file (valore iniziale da misurare, minimo 256 MiB).
+- Passphrase: 7 parole da una lista di 7776, circa 90 bit, sempre generata. Argon2id con parametri scritti nel file: oggi 256 MiB, 3 passaggi, 4 corsie, che sono anche il minimo accettato. Il valore non è stato scelto misurando.
 - Chiave di recupero: 256 bit casuali, stampata una volta con un codice di controllo.
 - Cambiare la passphrase riscrive solo il blocco cifrato. Chi ha già copiato quello vecchio può ancora aprirlo con la vecchia passphrase: se è compromessa va **ruotato l'account**, che protegge i dati nuovi e non quelli già copiati.
 
@@ -143,7 +144,7 @@ $XDG_DATA_HOME/wayrecall/
 ### 5.5 Indice
 Derivato e ricostruibile, mai sincronizzato. Il daemon non può aggiornarlo, perché non ha chiavi di lettura: lo fa l'app allo sblocco, leggendo i pacchetti `text`.
 
-Due indici SQLCipher con FTS5: uno per questo PC (chiave derivata dalla lettura PC) e uno per tutti (derivata dall'account). Chi sblocca solo il PC non apre il secondo.
+Un indice SQLCipher con FTS5, con chiave derivata dall'account. Quello del singolo PC, previsto, **non è fatto**: servirà con lo sblocco del singolo PC (4.3).
 
 A ogni apertura, prima di mostrare risultati, l'app elimina dagli indici il testo scaduto. Se non viene aperta, l'indice resta su disco, cifrato, oltre la scadenza.
 
