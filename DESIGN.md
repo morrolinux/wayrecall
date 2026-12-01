@@ -1,32 +1,32 @@
-# Archivio cifrato e server: progetto
+# Archivio cifrato e storage: progetto
 
-Stato: **approvato** il 1 dicembre 2026.
+Stato: **approvato** il 1 dicembre 2026. Rivisto lo stesso giorno: storage S3 al posto di un server proprio.
 Decisioni: sezione 12.
 
 ## 1. Requisiti
 
 Stabiliti dal proprietario:
 
-1. Uso solo locale completo, senza server.
-2. Server facoltativo, cifratura end-to-end. Sul server va tutto: schermate, trascrizioni, audio.
-3. Massima sicurezza anche contro il server: si legge da un'app installata. Nessuna pagina web fornita dal server; un PC senza app non può leggere.
-4. Più PC registrano sullo stesso server; il proprietario cerca su tutti insieme.
+1. Uso solo locale completo, senza altro.
+2. Storage remoto facoltativo, cifratura end-to-end. Ci va tutto: schermate, trascrizioni, audio.
+3. Massima sicurezza anche contro lo storage: si legge da un programma installato, mai da una pagina web altrui.
+4. Più PC registrano; il proprietario cerca su tutti insieme, con **una sola passphrase**.
 5. Passphrase lunga generata, più chiave di recupero.
-6. Retention automatica sul server, secondo una regola firmata dal proprietario.
-7. Server in casa, trasferibile su VPS; blocchi su disco o su S3, anche in cloud.
+6. Retention automatica.
+7. Nessun server proprio: uno storage di scrittura (S3 o cartella) e uno o più in lettura. S3 in casa (Garage) o in cloud. I permessi del bucket sono una scelta dell'utente.
 8. Elaborazioni (OCR, trascrizione) solo locali.
 
-Principio: **un solo formato**. Senza server la cartella locale è l'archivio; con il server è un buffer di invio. Il daemon non sa leggere ciò che scrive.
+Principio: **un solo formato**. Senza S3 la cartella locale è l'archivio; con S3 è un buffer di invio. Il daemon non sa leggere ciò che scrive.
 
 ## 2. Scrivere e leggere
 
 | Operazione | Chiavi necessarie | Sblocco |
 |---|---|---|
 | Registrare e cifrare | pubbliche del PC | **nessuno** |
-| Caricare sul server | firma del PC | **nessuno** |
+| Caricare su S3 | credenziali S3 di scrittura | **nessuno** |
 | Cercare e guardare la cronologia di questo PC | lettura del PC | passphrase (in seguito anche portachiavi o TPM) |
 | Cercare su tutti i PC | account | passphrase o chiave di recupero |
-| Aggiungere o revocare un PC, cancellare, cambiare la retention | firma dell'account | passphrase o chiave di recupero |
+| Aggiungere o revocare un PC | firma dell'account | passphrase o chiave di recupero |
 
 Lo sblocco del singolo PC serve quindi **solo a leggere**. Registrazione e caricamento partono all'avvio della sessione e non chiedono nulla.
 
@@ -34,18 +34,18 @@ Lo sblocco del singolo PC serve quindi **solo a leggere**. Registrazione e caric
 
 | Scenario | Esito |
 |---|---|
-| Server o S3 letti da altri | contenuti protetti; visibili i metadati (sotto) |
-| Server compromesso che modifica o inventa dati | rilevato: le firme non tornano |
-| Server che cancella o nasconde dati | **non impedito**; rilevato dalla catena dei manifest se il buco è nel mezzo, o se l'app ha già visto uno stato più recente. Un'app nuova può non accorgersene |
+| S3 letto da altri | contenuti protetti; visibili i metadati (sotto) |
+| Storage che modifica o inventa dati | rilevato: le firme non tornano |
+| Storage che cancella o nasconde dati | **non impedito**; rilevato dalla catena dei manifest se il buco è nel mezzo, o se il lettore ha già visto uno stato più recente |
 | Disco del PC rubato, spento | protetto dalla cifratura, se la chiave di lettura non è ricavabile dal disco (vedi 4.3) |
 | Malware con l'utente del PC, durante l'uso | **non protetto**: vede già lo schermo. Non ottiene la cronologia degli altri PC finché l'account resta bloccato |
 | Malware presente mentre l'account è sbloccato | **non protetto**: legge tutto |
-| PC che registra compromesso | non cancella né rilegge lo storico sul server; può aggiungere dati falsi a proprio nome |
+| PC che registra compromesso | non rilegge lo storico. Può aggiungere dati falsi a proprio nome e, **se le credenziali S3 lo permettono, cancellare o sovrascrivere** ciò che c'è nel suo bucket (8.2) |
 | Passphrase rubata insieme al blocco cifrato dell'account | legge tutto, anche in futuro, finché non si ruota l'account |
 | Perdita di passphrase **e** chiave di recupero | i dati non sono recuperabili |
-| App o aggiornamento malevolo | **non protetto**: servono rilasci firmati |
+| Programma o aggiornamento malevolo | **non protetto**: servono rilasci firmati |
 
-"Zero trust" vale quindi per **riservatezza e integrità**, non per **disponibilità** e **metadati**. Il server vede: numero di PC, orari e volumi di caricamento, indirizzi IP, tipo e giorno di ogni blocco. Un VPS o un S3 in cloud non può leggere, ma può perdere o cancellare tutto: serve un backup altrove (8.4).
+"Zero trust" vale quindi per **riservatezza e integrità**, non per **disponibilità** e **metadati**. Lo storage vede: numero di PC, orari e volumi di caricamento, indirizzi IP, tipo e giorno di ogni blocco. Un S3 in cloud non può leggere, ma può perdere o cancellare tutto: serve un backup altrove (8.4).
 
 ## 4. Chiavi
 
@@ -66,11 +66,11 @@ firma account ──certifica──▶ firma PC ──firma──▶ manifest
 - Cambiare la passphrase riscrive solo il blocco cifrato. Chi ha già copiato quello vecchio può ancora aprirlo con la vecchia passphrase: se è compromessa va **ruotato l'account**, che protegge i dati nuovi e non quelli già copiati.
 
 ### 4.2 PC
-- **Firma PC** (Ed25519): firma manifest e richieste al server. Deve funzionare senza sblocco, quindi sta in un file 0600 (o nel TPM). Chi la ruba può scrivere dati falsi, non leggere.
+- **Firma PC** (Ed25519): firma i manifest. Deve funzionare senza sblocco, quindi sta in un file 0600 (o nel TPM). Chi la ruba può scrivere dati falsi, non leggere.
 - **Lettura PC**: la parte privata viene cifrata verso l'account e conservata così; in seguito, facoltativamente, anche nel portachiavi o nel TPM. Il daemon usa solo la parte pubblica.
 - **Chiave mensile**: il daemon la genera, cifra la parte privata verso la lettura PC, salva e rilegge il file **prima** di usarla, poi scarta la privata. Se quel file si perde, il mese è illeggibile: per questo va sempre caricato prima dei dati e tenuto in doppia copia.
 
-La chiave mensile permette di condividere o dismettere un periodo. Distruggerla equivale a una cancellazione solo se spariscono tutte le copie, anche quelle di un server ostile.
+La chiave mensile permette di condividere o dismettere un periodo. Distruggerla equivale a una cancellazione solo se spariscono tutte le copie, anche quelle di un storage ostile.
 
 ### 4.3 Sblocco locale
 | Metodo | Protegge da | Non protegge da |
@@ -83,11 +83,15 @@ La chiave mensile permette di condividere o dismettere un periodo. Distruggerla 
 Si parte con la sola passphrase. Portachiavi e TPM sono facoltativi e **non prioritari**. La chiave account **non** viene mai salvata in TPM o portachiavi; resta in RAM e si cancella dopo un timeout e al blocco dello schermo.
 
 ### 4.4 Aggiungere un PC
-1. Il nuovo PC genera le proprie chiavi e mostra un codice (impronta delle chiavi).
-2. Un'app sbloccata mostra la richiesta; il proprietario confronta il codice.
-3. L'app firma il certificato e comunica la chiave pubblica dell'account, verificata con lo stesso codice nei due sensi.
+Con una sola passphrase non serve un'approvazione a distanza:
 
-Nulla è accettato solo perché lo dice il server. La revoca è un documento firmato che indica l'ultimo manifest valido del PC.
+1. Da un PC già configurato si esporta un **file di connessione**: indirizzi e credenziali S3 cifrati verso l'account, più il segreto account cifrato.
+2. Sul nuovo PC si importa il file e si digita la passphrase.
+3. Per registrare, il nuovo PC crea le proprie chiavi, le certifica con l'account appena sbloccato e carica il certificato. Poi l'account si blocca di nuovo.
+
+La passphrase verifica anche le chiavi pubbliche dell'account: un file di connessione o un bucket manomessi vengono rifiutati. La revoca è un documento firmato che indica l'ultimo manifest valido del PC; le credenziali S3 vanno revocate a parte.
+
+La chiave per PC resta, anche se oggi la passphrase apre sempre l'account: costa poco e servirà allo sblocco del singolo PC (4.3).
 
 ## 5. Formato
 
@@ -97,7 +101,7 @@ Unità minima: un fotogramma, un pezzo di audio, un testo. Ogni record è **un f
 Il costo fisso di age (qualche centinaio di byte) è trascurabile per immagini e audio; i testi vengono raggruppati.
 
 ### 5.2 Pacchetti
-Un pacchetto raccoglie i record di una fascia di tempo fissa (10 minuti), uno per livello. Serve solo a raggruppare i file: senza, ci sarebbero migliaia di file al giorno per schermo, e il server vedrebbe l'istante di ogni cattura. I record vengono comunque cifrati e scritti su disco appena prodotti:
+Un pacchetto raccoglie i record di una fascia di tempo fissa (10 minuti), uno per livello. Serve solo a raggruppare i file: senza, ci sarebbero migliaia di file al giorno per schermo, e lo storage vedrebbe l'istante di ogni cattura. I record vengono comunque cifrati e scritti su disco appena prodotti:
 
 | Livello | Contenuto | Retention predefinita |
 |---|---|---|
@@ -106,7 +110,7 @@ Un pacchetto raccoglie i record di una fascia di tempo fissa (10 minuti), uno pe
 | `audio` | Opus, tracce separate | 30 giorni |
 | `text` | OCR, trascrizioni | 90 giorni |
 
-Tutti i valori sono configurabili. La retention vale **ovunque**: server, cartella locale, indici e miniature in cache. `thin` serve a conservare una traccia visiva dopo la scadenza di `full`, per la stessa durata del testo.
+Tutti i valori sono configurabili. La retention vale **ovunque**: S3, cartella locale, indici e miniature in cache. `thin` serve a conservare una traccia visiva dopo la scadenza di `full`, per la stessa durata del testo.
 
 Deduplicazione di `full`: un fotogramma identico si salva di nuovo solo ogni 5 minuti o a nuova fascia; un cambiamento fino allo 0,5% dei blocchi (cursore, orologio) al massimo ogni 30 secondi, confrontando sempre con l'ultimo salvato. `thin`: lato lungo fino a 1280 pixel, qualità 60, solo se è cambiato qualcosa o ogni 10 minuti.
 
@@ -117,11 +121,13 @@ I livelli nascono **alla registrazione**: dopo, per creare le versioni ridotte s
 - A fine fascia il pacchetto si chiude e diventa immutabile.
 
 ### 5.3 Manifest
-In chiaro, perché il server deve poterlo usare, e firmato dal PC:
+In chiaro, perché retention e trasferimento non devono richiedere chiavi, e firmato dal PC:
 
 `versione, account, PC, sequenza, hash precedente, mese, livello, giorno, id pacchetto, lunghezza, hash, posizione e hash dell'elenco interno`
 
-Ogni PC ha una catena. Il manifest resta anche dopo la cancellazione del pacchetto: l'app distingue "scaduto secondo la regola" da "mancante". L'app sbloccata può pubblicare un **checkpoint** firmato con l'ultimo stato visto di ogni PC, per dare un riferimento alle app nuove.
+Ogni PC ha una catena. Il manifest resta anche dopo la cancellazione del pacchetto: l'app distingue "scaduto secondo la regola" da "mancante". Un lettore sbloccato potrà pubblicare un **checkpoint** firmato con l'ultimo stato visto di ogni PC, per dare un riferimento ai lettori nuovi e non verificare sempre tutta la catena.
+
+In locale è un file che cresce. Su S3 sono oggetti numerati, uno per invio, accorpati periodicamente.
 
 ### 5.4 Cartella locale
 ```
@@ -150,7 +156,7 @@ cattura → deduplicazione → OCR / trascrizione → cifratura → pacchetto �
 
 - Testo in chiaro solo in RAM: core dump disattivati, temporanei mai su disco. Lo swap non cifrato resta un rischio da segnalare all'avvio.
 - L'audio viene cifrato subito. Se la trascrizione resta indietro, l'audio in attesa sta in RAM; oltre un limite va in un file cifrato con una chiave solo in RAM, perso al riavvio. L'app può completare le trascrizioni mancanti dopo lo sblocco.
-- **Dimentica gli ultimi minuti**: il daemon può cancellare senza chiavi i pacchetti non ancora caricati. Il ritardo di caricamento è configurabile, predefinito 0: si carica appena la fascia si chiude. Dopo il caricamento serve una cancellazione firmata dall'account, e un server ostile potrebbe ignorarla.
+- **Dimentica gli ultimi minuti**: il daemon può cancellare senza chiavi i pacchetti non ancora caricati. Il ritardo di caricamento è configurabile, predefinito 0: si carica appena la fascia si chiude. Dopo il caricamento serve una cancellazione su S3, se le credenziali la permettono, e uno storage ostile potrebbe ignorarla.
 - Pausa manuale, esclusione di app e indicatore.
 
 ## 7. Programmi
@@ -159,56 +165,77 @@ cattura → deduplicazione → OCR / trascrizione → cifratura → pacchetto �
 |---|---|---|
 | `core` | formato, chiavi, firme, verifica; niente rete né cattura | tutte |
 | `daemon` | cattura, elaborazione, pacchetti, caricamento | Linux Wayland |
-| `app` | sblocco, ricerca, visualizzazione, gestione PC | Linux; altre in seguito |
-| `server` | ricezione, consegna, retention | Linux |
+| `app` | sblocco, ricerca, visualizzazione, più storage insieme | Linux; altre in seguito |
+| `storage` | stessa interfaccia per cartella e S3; nessuna chiave | tutte |
 
 - `app` usa un toolkit nativo, **senza webview**: il testo registrato non è fidato e potrebbe contenere HTML ostile.
-- `server` è separato dal daemon e non include cattura né codice di decifratura.
 - Le immagini si decodificano con librerie in Rust sicuro; i file da altri PC sono comunque verificati (firma) prima della decodifica.
 
-## 8. Server
+## 8. Storage
 
-### 8.1 Operazioni
-| Chi | Può |
+### 8.1 Configurazione
+- **Uno di scrittura** per PC: cartella o S3.
+- **Uno o più di lettura**: S3 o cartella. La cartella serve all'uso solo locale. Il lettore unisce i risultati di tutti.
+- Un solo account per tutti i PC.
+
+Struttura nel bucket (la cartella locale ha anche i file privati del PC, 5.4):
+```
+account/        segreto cifrato, certificati, revoche
+epochs/<PC>/    chiavi mensili cifrate, caricate prima dei dati
+manifests/<PC>/ oggetti numerati
+packs/<PC>/<livello>/<giorno>/<pacchetto>
+```
+
+### 8.2 Permessi S3
+Ideale: chi registra può **solo aggiungere**, senza leggere, cancellare né sovrascrivere; credenziali di lettura separate, solo per chi consulta. Quanto è possibile dipende dal prodotto, e la scelta è dell'utente.
+
+Garage (documentazione e segnalazioni lette il 1 dicembre 2026):
+
+| | Garage |
 |---|---|
-| PC certificato | aggiungere manifest, pacchetti e chiavi mensili cifrate; sapere cosa è già arrivato |
-| PC sbloccato (chiave derivata dalla lettura PC) | scaricare solo i propri pacchetti |
-| Account (firma) | leggere tutto, cancellare, pubblicare certificati, revoche e regole |
-| Passphrase (senza app associata) | scaricare il segreto account cifrato, per configurare un'app nuova |
+| Permessi | per chiave e per **bucket** (lettura, scrittura, proprietario), non per prefisso |
+| Solo aggiunta | **no**: secondo gli sviluppatori oggi non c'è modo di ottenerla (issue 1313) |
+| Versioning, object lock | no; versioning previsto dal 2027 |
+| Scadenza automatica (lifecycle) | sì, per l'azione di scadenza |
 
-Le richieste sono firmate con un numero monouso. Per la passphrase si deriva un valore separato (Argon2id, poi HKDF con un'etichetta propria): il server ne tiene solo l'hash. Un PC non può cancellare né sostituire nulla, e ha una quota.
+Conseguenze con Garage:
+- **Un bucket per PC**: un PC compromesso può distruggere solo il proprio storico, non quello degli altri.
+- Il bucket del PC è cancellabile da chi ruba le sue credenziali: serve un **backup del bucket fatto altrove**, con credenziali che il PC non ha.
+- Credenziali di scrittura senza lettura: riducono ciò che un ladro può scaricare, che resta comunque cifrato.
 
-### 8.2 Retention
-Senza server la regola è una semplice impostazione del daemon. Con il server, la regola (giorni per livello e per PC, numero progressivo) è firmata dall'account. Il server la applica con il proprio orologio. Un server ostile può ignorarla o applicarla male: l'app segnala ciò che manca in anticipo, ma non può impedirlo né dimostrare che qualcosa sia stato davvero cancellato.
+Un comando di controllo proverà cosa permettono davvero le credenziali (leggere, cancellare, sovrascrivere) e lo dirà.
 
-### 8.3 Dove gira
-- Blocchi su disco o S3. Solo il server ha le credenziali S3; PC e app parlano solo con il server.
-- In casa: raggiungibile in LAN, o da fuori via VPN o reverse proxy. TLS sempre: non protegge i contenuti, che sono già cifrati, ma i metadati e le richieste.
-- Spostarlo su un VPS: copiare dati e configurazione, cambiare l'indirizzo. Le chiavi non cambiano, perché il server non ne ha.
+### 8.3 Retention
+Impostazione locale del PC (comando `retention`), non firmata: uno storage ostile può ignorare qualunque regola. Su S3 si applica in due modi, anche insieme:
+- il PC cancella i propri blocchi scaduti, se le credenziali lo permettono;
+- una regola di scadenza del bucket per livello, che vale anche a PC spento.
+
+Il lettore deve distinguere "scaduto" da "mancante": il PC pubblica la propria regola insieme ai manifest, firmata, solo a questo scopo.
 
 ### 8.4 Backup
-Con il server la cartella locale è solo un buffer (8.5), quindi il server è l'**unica copia** e il backup è necessario. Il backup è una copia dei file cifrati, senza chiavi. Se la copia deve resistere a un server compromesso, non deve essere cancellabile da lui (versioning o object lock, da conciliare con la retention). Un backup conserva anche ciò che la retention ha cancellato.
+Con S3 la cartella locale è solo un buffer (8.5), quindi il bucket è l'**unica copia** e il backup è necessario. È una copia degli oggetti cifrati, senza chiavi. Un backup conserva anche ciò che la retention ha cancellato.
 
 ### 8.5 Buffer locale
-Con il server, un pacchetto viene eliminato dal PC appena il server ne conferma la ricezione.
+Con S3, un pacchetto viene eliminato dal PC appena il caricamento è confermato.
 
-- La conferma arriva solo dopo la scrittura durevole (fsync, o S3 con checksum), e riporta l'hash ricalcolato dal server: il PC lo confronta prima di eliminare.
-- **Limite accettato**: la conferma non prova che il server conservi davvero i dati. Un guasto subito dopo, o un server che mente, li perde.
+- Si invia il checksum e lo storage lo verifica; se il prodotto non lo fa, si usa la risposta disponibile, e il comando di controllo lo segnala. Da provare su Garage.
+- **Limite accettato**: la conferma non prova che lo storage conservi davvero i dati.
 - Restano sempre sul PC, perché piccoli e critici: chiavi mensili cifrate e manifest.
-- Senza rete il buffer cresce fino a un limite configurabile (proposta: 20 GiB). Raggiunto il limite la registrazione va in pausa e lo segnala, senza buttare dati non inviati. La retention vale comunque.
-- La lettura, anche della cronologia di questo PC, richiede quindi il server. L'app tiene le immagini scaricate solo in RAM; offline resta cercabile il testo già indicizzato.
-- Passando da uso locale a server, l'archivio esistente viene caricato e poi eliminato allo stesso modo.
+- Senza rete il buffer cresce fino a un limite configurabile (20 GiB). Raggiunto il limite la registrazione va in pausa e lo segnala, senza buttare dati non inviati. La retention vale comunque.
+- La lettura, anche della cronologia di questo PC, richiede quindi S3 e le sue credenziali di lettura. Le immagini scaricate stanno solo in RAM; offline resta cercabile il testo già indicizzato.
+- Passando da uso locale a S3, l'archivio esistente viene caricato e poi eliminato allo stesso modo.
+- Le credenziali di scrittura stanno in un file 0600, perché il caricamento non chiede sblocco. Quelle di lettura sono cifrate verso l'account.
 
 ### 8.6 Volumi
-Stime per 8 ore, senza deduplicazione:
+Misure sul portatile GNOME (un solo schermo 1080p, uso normale, pochi minuti):
 
-| PC | Dati | Upload medio |
-|---|---|---|
-| portatile GNOME, 1 schermo (329 KiB a immagine, misurati) | 1,8 GiB | 0,55 Mbit/s |
-| 4 schermi | 6 GiB | 1,8 Mbit/s |
-| audio, 2 tracce a 24 kbit/s | 170 MB | trascurabile |
+| | per 10 minuti | per 8 ore | a regime |
+|---|---|---|---|
+| `full` senza deduplicazione | 38,5 MiB | 1,8 GiB | 9 GiB (5 giorni) |
+| `full` con deduplicazione | 11 MiB | 0,5 GiB | 2,6 GiB (5 giorni) |
+| `thin` | 1,1 MiB | 53 MiB | 4,6 GiB (90 giorni) |
 
-Spazio a regime **sul server**, per ogni PC, registrando 8 ore tutti i giorni: immagini 9 GiB (portatile) o 30 GiB (4 schermi); immagini ridotte circa 2,5 GiB per schermo (supponendo 60 KiB l'una); audio circa 5 GB. Sul PC, di norma, solo la fascia in corso e quella in invio. Il testo non è ancora stimabile. La deduplicazione resta utile, soprattutto per banda e CPU.
+La misura con deduplicazione copre solo 8 minuti: indicativa. `thin` pesa circa 110 KiB a immagine, quasi il doppio della stima iniziale. Audio (stima): 170 MB per 8 ore con 2 tracce a 24 kbit/s, circa 5 GB a regime. Il testo non è ancora stimabile.
 
 ## 9. Librerie
 
@@ -230,11 +257,11 @@ Post-quantum: chi copia oggi i blocchi potrebbe decifrarli con un computer quant
 
 - Vettori di prova fissi per ogni formato, e decifratura incrociata con lo strumento `age` ufficiale.
 - Manomissione: ogni byte modificato, record scambiati, pacchetti troncati, manifest ripetuti o mancanti devono dare errore.
-- Server ostile simulato: nasconde, ripete, inventa, ripristina vecchie regole.
+- Storage ostile simulato: nasconde, ripete, inventa, cancella. Prova su un Garage vero in container.
 - Arresto improvviso in ogni punto della scrittura: si perde al massimo il record in corso.
 - Prova che il daemon non può rileggere: nessuna chiave di lettura in chiaro su disco o nei suoi file.
 - Ripristino da zero con la sola chiave di recupero.
-- Prima di usarlo con dati veri su un server esterno: revisione esterna della parte crittografica.
+- Prima di usarlo con dati veri su uno storage esterno: revisione esterna della parte crittografica.
 
 ## 11. Ordine di lavoro
 
@@ -245,7 +272,7 @@ Post-quantum: chi copia oggi i blocchi potrebbe decifrarli con un computer quant
 5. Daemon e servizio systemd. Uno stop dal pannello **non** deve far ripartire il servizio.
 6. OCR, indice, ricerca.
 7. App.
-8. Server, più PC, retention, S3.
+8. Storage S3, più PC, comando di controllo dei permessi.
 9. Audio e trascrizione. Il formato li prevede da subito; si può anticipare.
 10. Sblocco con portachiavi e TPM, facoltativo.
 
@@ -254,11 +281,12 @@ Dopo il punto 3 wayrecall è usabile in locale con dati cifrati.
 ## 12. Decisioni
 
 Prese dal proprietario:
-- Il segreto account cifrato va anche sul server.
+- S3 al posto di un server proprio; Garage in casa; i permessi li decide l'utente. Una sola passphrase per tutti i PC. **Sostituiscono** il server e la regola di retention firmata decisi prima.
+- Il segreto account cifrato va anche nello storage.
 - Retention configurabile: immagini 5 giorni, audio 30, testo 90.
 - Ritardo di caricamento configurabile.
 - Immagini ridotte conservate 90 giorni.
-- Con il server, copia locale solo come buffer: eliminata alla conferma.
+- Con S3, copia locale solo come buffer: eliminata alla conferma.
 - TPM non obbligatorio e non prioritario.
 - Ritardo di caricamento predefinito 0; fasce da 10 minuti; buffer senza rete fino a 20 GiB, poi pausa con avviso.
 - X25519 con formato versionato; post-quantum in seguito.
