@@ -16,3 +16,10 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 rustix = { version = "1", features = ["event", "fs", "mm"] }
+
+[workspace]
+members = ["crates/core"]
+
+# Argon2 is unusably slow without optimisation.
+[profile.dev.package."*"]
+opt-level = 2

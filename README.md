@@ -30,7 +30,7 @@ Needs podman; nothing is installed on the host.
 ```
 podman build -t wayrecall-dev -f dev/Containerfile dev
 dev/run cargo build --release
-dev/run cargo test
+dev/run cargo test --workspace
 dev/run dev/test-sway.sh     # headless end-to-end test, needs the release build
 
 podman build -t wayrecall-gnome -f dev/gnome/Containerfile dev/gnome

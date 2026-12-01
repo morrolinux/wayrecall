@@ -5,5 +5,5 @@ RUN dnf -y --setopt=install_weak_deps=False install \
       rust cargo rustfmt clippy clang-devel gcc pkgconf-pkg-config \
       pipewire-devel dbus-daemon \
       sway grim foot python3-pillow swaybg xdg-desktop-portal xdg-desktop-portal-wlr \
-      pipewire wireplumber procps-ng mesa-dri-drivers \
+      pipewire wireplumber procps-ng mesa-dri-drivers age \
   && setcap -r /usr/bin/sway && dnf clean all

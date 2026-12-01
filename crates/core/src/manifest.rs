@@ -1,0 +1,214 @@
+//! The signed list of everything a device has written.
+
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::device::{Device, DevicePublic};
+use crate::pack::{Closed, Head, Level, Part};
+use crate::signed::{Document, Signed};
+use crate::{check_version, Hash, Id, VERSION};
+
+/// In clear, for the server; signed by the device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    v: u32,
+    pub account: Id,
+    pub device: Id,
+    /// 0 for the first one, then without gaps.
+    pub seq: u64,
+    /// Hash of the previous entry; absent in the first.
+    pub prev: Option<Hash>,
+    pub epoch: Id,
+    pub pack: Id,
+    pub level: Level,
+    pub day: String,
+    pub len: u64,
+    pub hash: Hash,
+    /// Where the pack's index is; absent in a pack recovered after a crash.
+    pub index: Option<Part>,
+}
+
+impl Document for Entry {
+    const TYPE: &'static str = "manifest-entry";
+}
+
+impl Entry {
+    pub(crate) fn describes(&self, head: &Head) -> bool {
+        self.account == head.account
+            && self.device == head.device
+            && self.epoch == head.epoch
+            && self.pack == head.pack
+            && self.level == head.level
+            && self.day == head.day
+    }
+}
+
+/// Last known point of a chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tip {
+    pub seq: u64,
+    pub hash: Hash,
+}
+
+/// Verifies a whole chain: signatures, order, no gaps, no pack listed twice.
+///
+/// A missing tail looks like a shorter chain, so `known` is the newest point
+/// already seen: the chain must contain it.
+pub fn verify(chain: &[Signed], device: &DevicePublic, known: Option<Tip>) -> Result<Vec<Entry>> {
+    let mut entries = Vec::with_capacity(chain.len());
+    let mut packs = HashSet::new();
+    let mut prev = None;
+    let mut seen_known = known.is_none();
+    for (i, signed) in chain.iter().enumerate() {
+        let entry: Entry = signed
+            .open(&device.sign)
+            .with_context(|| format!("manifest entry {i}"))?;
+        check_version(entry.v)?;
+        ensure!(
+            entry.account == device.account && entry.device == device.id,
+            "manifest entry {i} is of another device"
+        );
+        ensure!(
+            entry.seq == i as u64 && entry.prev == prev,
+            "the manifest is not continuous at entry {i}"
+        );
+        ensure!(packs.insert(entry.pack), "a pack is listed twice");
+        let hash = signed.hash::<Entry>();
+        seen_known |= known
+            == Some(Tip {
+                seq: entry.seq,
+                hash,
+            });
+        prev = Some(hash);
+        entries.push(entry);
+    }
+    ensure!(
+        seen_known,
+        "the manifest is older than, or differs from, one seen before"
+    );
+    Ok(entries)
+}
+
+/// The device's own chain, one JSON document per line.
+pub struct Log {
+    file: File,
+    chain: Vec<Signed>,
+    entries: Vec<Entry>,
+    end: u64,
+    broken: bool,
+}
+
+impl Log {
+    /// Opens or creates the log; a partial last line, left by a crash, is
+    /// dropped. Anything else wrong is an error.
+    pub fn open(path: &Path, device: &DevicePublic) -> Result<Self> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        let mut text = Vec::new();
+        file.read_to_end(&mut text)?;
+        let end = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let chain = text[..end]
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(serde_json::from_slice)
+            .collect::<Result<Vec<Signed>, _>>()
+            .context("manifest log")?;
+        let entries = verify(&chain, device, None)?;
+        if end < text.len() {
+            file.set_len(end as u64)?;
+        }
+        file.seek(SeekFrom::Start(end as u64))?;
+        file.sync_all()?;
+        let dir = path.parent().context("no parent directory")?;
+        File::open(dir)?.sync_all()?;
+        Ok(Self {
+            file,
+            chain,
+            entries,
+            end: end as u64,
+            broken: false,
+        })
+    }
+
+    pub fn chain(&self) -> &[Signed] {
+        &self.chain
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn tip(&self) -> Option<Tip> {
+        Some(Tip {
+            seq: self.entries.last()?.seq,
+            hash: self.chain.last()?.hash::<Entry>(),
+        })
+    }
+
+    pub fn contains(&self, pack: &Id) -> bool {
+        self.entries.iter().any(|e| e.pack == *pack)
+    }
+
+    /// Adds a closed pack. Adding it again, after a crash between closing the
+    /// pack and writing the log, changes nothing.
+    pub fn append(&mut self, device: &Device, pack: &Closed) -> Result<()> {
+        ensure!(!self.broken, "the log could not be repaired after an error");
+        let public = device.public();
+        ensure!(
+            pack.head.account == public.account && pack.head.device == public.id,
+            "pack of another device"
+        );
+        if let Some(known) = self.entries.iter().find(|e| e.pack == pack.head.pack) {
+            ensure!(
+                known.hash == pack.hash,
+                "the pack changed after it was listed"
+            );
+            return Ok(());
+        }
+        let entry = Entry {
+            v: VERSION,
+            account: public.account,
+            device: public.id,
+            seq: self.entries.len() as u64,
+            prev: self.tip().map(|t| t.hash),
+            epoch: pack.head.epoch,
+            pack: pack.head.pack,
+            level: pack.head.level,
+            day: pack.head.day.clone(),
+            len: pack.len,
+            hash: pack.hash,
+            index: pack.index,
+        };
+        let signed = device.sign(&entry)?;
+        let mut line = serde_json::to_vec(&signed)?;
+        line.push(b'\n');
+        let written = self
+            .file
+            .write_all(&line)
+            .and_then(|()| self.file.sync_data());
+        if let Err(e) = written {
+            let rewound = self
+                .file
+                .set_len(self.end)
+                .and_then(|()| self.file.seek(SeekFrom::Start(self.end)));
+            self.broken = rewound.is_err();
+            return Err(e).context("writing the manifest");
+        }
+        self.end += line.len() as u64;
+        self.chain.push(signed);
+        self.entries.push(entry);
+        Ok(())
+    }
+}

@@ -1,0 +1,29 @@
+//! The encrypted archive format. See DESIGN.md, sections 4 and 5.
+//!
+//! No network and no capture code here. Everything read back is verified
+//! before use; nothing is trusted because of where it was stored.
+
+pub mod account;
+mod bytes;
+mod crypt;
+pub mod device;
+pub mod epoch;
+pub mod manifest;
+pub mod pack;
+pub mod passphrase;
+pub mod record;
+pub mod signed;
+pub mod time;
+
+pub use bytes::{Hash, Id, VerifyKey};
+
+/// Version of every structure defined in this crate.
+pub const VERSION: u32 = 1;
+
+pub(crate) fn check_version(v: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(v == VERSION, "unsupported format version {v}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod vectors;

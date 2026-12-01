@@ -111,13 +111,13 @@ Tutti i valori sono configurabili. La retention vale **ovunque**: server, cartel
 I livelli nascono **alla registrazione**: dopo, per creare le versioni ridotte servirebbe la chiave di lettura. La retention diventa così una semplice cancellazione di file, possibile senza chiavi.
 
 - I record si scrivono uno alla volta: un arresto improvviso perde solo quello in corso.
-- L'elenco interno (orari, posizioni) è cifrato. Gli identificativi dei pacchetti sono casuali.
+- L'elenco interno (orari, posizioni, hash di ogni record) è cifrato e permette di scaricare e verificare un solo record. Manca nei pacchetti recuperati dopo un arresto, che si leggono interi. Gli identificativi dei pacchetti sono casuali.
 - A fine fascia il pacchetto si chiude e diventa immutabile.
 
 ### 5.3 Manifest
 In chiaro, perché il server deve poterlo usare, e firmato dal PC:
 
-`versione, account, PC, sequenza, hash precedente, mese, livello, giorno, id pacchetto, lunghezza, hash`
+`versione, account, PC, sequenza, hash precedente, mese, livello, giorno, id pacchetto, lunghezza, hash, posizione e hash dell'elenco interno`
 
 Ogni PC ha una catena. Il manifest resta anche dopo la cancellazione del pacchetto: l'app distingue "scaduto secondo la regola" da "mancante". L'app sbloccata può pubblicare un **checkpoint** firmato con l'ultimo stato visto di ogni PC, per dare un riferimento alle app nuove.
 
@@ -214,7 +214,7 @@ Versioni lette da crates.io e dal changelog di age il 1 dicembre 2026:
 
 | Uso | Libreria | Nota |
 |---|---|---|
-| Cifratura record | `age` 0.12.1 | dichiarata beta prima della 1.0; formato age stabile |
+| Cifratura record | `age` 0.12.1 | dichiarata beta prima della 1.0; formato age stabile. Con essa `core` arriva a circa 200 dipendenze, incluse traduzioni e algoritmi non usati: da valutare |
 | Passphrase | `argon2` 0.6.0 | |
 | Firme | `ed25519-dalek` 3.0.0 | |
 | Derivazione, hash | `hkdf` 0.13.0, `blake3` 1.8.9 | |
