@@ -1,0 +1,5 @@
+# A systemd user session with headless Sway, for dev/service/test.sh.
+FROM localhost/wayrecall-dev
+RUN dnf -y --setopt=install_weak_deps=False install systemd systemd-pam dbus-broker libnotify && dnf clean all \
+  && useradd -m tester && mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/tester
+CMD ["/sbin/init"]

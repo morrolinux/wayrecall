@@ -121,8 +121,35 @@ python3 -I "$here/consent.py" 1; finish
 [ $rc = 0 ] && grep -q '^Meta-0 ' "$work/log" && grep -q 'Meta-1 is connected but NOT captured' "$work/log" && ! grep -q '^Meta-1 [0-9]' "$work/log"; check $? "unchosen screen is reported"
 
 start stop 30; before=$(date +%s); ev 'Main.panel.statusArea.screenSharing._stopSharing()' >/dev/null; finish
-[ $rc = 1 ] && [ $(($(date +%s) - before)) -lt 6 ] && grep -q 'sharing was stopped' "$work/log"; check $? "stop from the panel ends the run"
+[ $rc = 3 ] && [ $(($(date +%s) - before)) -lt 6 ] && grep -q 'sharing was stopped' "$work/log"; check $? "stop from the panel ends the run"
 timeout 20 "$bin" shot --dry-run >"$work/log" 2>&1; check $? "can be started again after a stop"
+
+# PipeWire restarting is not the user stopping.
+start pipewire 20; pkill -x wireplumber; pkill -x pipewire; sleep 3
+pipewire >"$work/pw.log" 2>&1 & sleep .5; wireplumber >"$work/wp.log" 2>&1 &
+sleep 14; paint '#407040'; dialog_open && d=1 || d=0; finish
+[ $rc$d = 00 ]; check $? "survives a PipeWire restart, no dialog (rc=$rc)"
+# Only this screen was chosen above.
+r=$(compare "$work/pipewire" Meta-0); check $? "after a PipeWire restart Meta-0 ($r)"
+
+# The portal knows us by name, when the desktop file is there.
+grep -q 'does not know wayrecall' "$work/log"; check $? "control: unknown without a desktop file"
+mkdir -p "$HOME/.local/share/applications"
+printf '[Desktop Entry]\nType=Application\nName=Wayrecall\nExec=/bin/true\nNoDisplay=true\n' >"$HOME/.local/share/applications/io.github.morrolinux.wayrecall.desktop"
+sleep 2; rm -f "$HOME/.local/state/wayrecall/portal-token"
+timeout 60 "$bin" shot --dry-run >"$work/log" 2>&1 & pid=$!; sleep 4
+gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell/Screenshot -m org.gnome.Shell.Screenshot.Screenshot false false "${OUT:-$work}/dialog.png" >/dev/null
+python3 -I "$here/consent.py"; finish
+[ $rc = 0 ] && ! grep -q 'does not know' "$work/log"; check $? "registered with the portal"
+timeout 20 "$bin" shot --dry-run >"$work/log" 2>&1; check $? "its token works"
+gdbus call --session -d org.freedesktop.impl.portal.PermissionStore -o /org/freedesktop/impl/portal/PermissionStore -m org.freedesktop.impl.portal.PermissionStore.List screencast
+id=$(cat "$HOME/.local/state/wayrecall/portal-token")
+gdbus call --session -d org.freedesktop.impl.portal.PermissionStore -o /org/freedesktop/impl/portal/PermissionStore -m org.freedesktop.impl.portal.PermissionStore.Lookup screencast "$id" | cut -c1-300
+
+# Declining the dialog is final too.
+rm -f "$HOME/.local/state/wayrecall/portal-token"
+timeout 60 "$bin" shot --dry-run >"$work/log" 2>&1 & pid=$!
+python3 -I "$here/consent.py" cancel; finish; [ $rc = 3 ] && grep -q declined "$work/log"; check $? "declining is final (rc=$rc)"
 
 [ $fails = 0 ] || { cat "$work/log"; tail -8 "$work/xdpg.log" "$work/xdp.log"; }
 echo "failures: $fails"; exit $((fails>0))

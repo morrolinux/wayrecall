@@ -3,11 +3,13 @@ mod capture;
 mod dedup;
 mod lock;
 mod prompt;
+mod service;
 
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,7 +18,7 @@ use anyhow::{bail, ensure, Context, Result};
 use archive::{Location, Period, Unlock};
 use capture::pixels::RgbImage;
 use capture::wayland::Protocol;
-use capture::BackendChoice;
+use capture::{BackendChoice, Final};
 use clap::{Args, Parser, Subcommand};
 use dedup::{Dedup, Fingerprint};
 use rustix::process::{setrlimit, Resource, Rlimit};
@@ -87,6 +89,11 @@ enum Command {
         #[arg(long)]
         deep: bool,
     },
+    /// Record in the background, from login, as a systemd user service.
+    Service {
+        #[command(subcommand)]
+        action: service::Action,
+    },
     /// Show or change how many days each level is kept.
     Retention {
         #[command(flatten)]
@@ -125,7 +132,25 @@ struct Options {
     quality: u8,
 }
 
-fn main() -> Result<()> {
+/// Identity towards the desktop; also the name of the desktop file.
+const APP_ID: &str = "io.github.morrolinux.wayrecall";
+/// Exit status after which the service is not restarted.
+const EXIT_FINAL: u8 = 3;
+
+fn main() -> ExitCode {
+    let Err(e) = command() else {
+        return ExitCode::SUCCESS;
+    };
+    eprintln!("Error: {e:#}");
+    service::notify_failure(&e);
+    if e.downcast_ref::<Final>().is_some() {
+        ExitCode::from(EXIT_FINAL)
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn command() -> Result<()> {
     let cli = Cli::parse();
     let location = &cli.location;
     // Memory holds screenshots and keys: never let it reach a core file.
@@ -161,6 +186,7 @@ fn main() -> Result<()> {
             out,
         } => archive::export(location, &unlock, &period, &out),
         Command::Verify { unlock, deep } => archive::verify(location, &unlock, deep),
+        Command::Service { action } => service::run(&action, location),
         Command::Retention { change } => archive::retention(location, &change),
         Command::ChangePassphrase { unlock } => archive::change_passphrase(location, &unlock),
     }
@@ -279,7 +305,12 @@ impl Sink {
             eprintln!("writing NOT encrypted files to {}", dir.display());
             return Ok(Self::Plain(dir.clone()));
         }
-        let (recorder, notes) = Recorder::open(location.open()?)?;
+        // Without an archive, or with another recorder at work, trying again
+        // would not help.
+        let (recorder, notes) = location
+            .open()
+            .and_then(Recorder::open)
+            .map_err(|e| Final::error(format!("{e:#}")))?;
         for note in notes {
             eprintln!("{note}");
         }

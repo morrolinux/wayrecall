@@ -2,8 +2,27 @@ pub mod pixels;
 pub mod portal;
 pub mod wayland;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use pixels::RgbImage;
+
+/// An error that trying again would not fix, or that the user caused on
+/// purpose. A service must not restart after it.
+#[derive(Debug)]
+pub struct Final(String);
+
+impl Final {
+    pub fn error(reason: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self(reason.into()))
+    }
+}
+
+impl std::fmt::Display for Final {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Final {}
 
 /// One screen's result. A failing screen must not stop the others.
 pub struct Shot {
@@ -46,10 +65,9 @@ pub fn open(choice: BackendChoice) -> Result<Box<dyn Backend>> {
                     Err(e) => eprintln!("{protocol:?} backend unavailable: {e:#}"),
                 }
             }
-            match portal::PortalBackend::open() {
-                Ok(backend) => Ok(Box::new(backend)),
-                Err(e) => bail!("no native capture protocol, and the portal failed: {e:#}"),
-            }
+            let backend = portal::PortalBackend::open()
+                .context("no native capture protocol, and the portal failed")?;
+            Ok(Box::new(backend))
         }
     }
 }

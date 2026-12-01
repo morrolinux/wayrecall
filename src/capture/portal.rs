@@ -12,6 +12,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ use spa::pod::{self, ChoiceValue, Pod, Property, PropertyFlags, Value};
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Rectangle, SpaTypes};
 
 use super::pixels::{to_upright_rgb, PixelFormat, RawImage, RgbImage, Transform};
-use super::{wayland, Backend, Shot};
+use super::{wayland, Backend, Final, Shot};
 
 /// Covers the time the user needs to answer the consent dialog.
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -39,6 +40,10 @@ const POLL: Duration = Duration::from_millis(50);
 const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
 const CLOSE_GRACE: Duration = Duration::from_millis(300);
 const MAX_RESTARTS: usize = 6;
+const PIPEWIRE_TIMEOUT: Duration = Duration::from_secs(60);
+const PIPEWIRE_SETTLE: Duration = Duration::from_secs(5);
+const START_ATTEMPTS: usize = 6;
+const START_PAUSE: Duration = Duration::from_secs(3);
 
 struct StreamSpec {
     node: u32,
@@ -65,6 +70,8 @@ struct Cast {
     all_named: bool,
     layout: Layout,
     closed: Arc<Mutex<Closed>>,
+    /// The connection to PipeWire broke.
+    lost: Arc<AtomicBool>,
     watcher: tokio::task::JoinHandle<()>,
     session: Arc<Session<Screencast>>,
     warmed_up: bool,
@@ -132,6 +139,24 @@ fn save_token(token: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Tells the portal who we are. Otherwise it goes by the terminal or service
+/// that started us, and a restore token given to one is refused to another.
+/// Older portals lack this, and it fails without the desktop file.
+async fn register() {
+    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if DONE.set(()).is_err() {
+        // Only accepted before anything else on the connection.
+        return;
+    }
+    if let Ok(id) = crate::APP_ID.parse() {
+        if let Err(e) = ashpd::register_host_app(id).await {
+            eprintln!(
+                "the portal does not know wayrecall by name (see `wayrecall service install`): {e}"
+            );
+        }
+    }
+}
+
 struct Started {
     proxy: Screencast,
     session: Session<Screencast>,
@@ -140,6 +165,7 @@ struct Started {
 }
 
 async fn start_session() -> Result<Started> {
+    register().await;
     let proxy = Screencast::new()
         .await
         .context("ScreenCast portal not available")?;
@@ -231,11 +257,20 @@ async fn watch_closed(
     set(Closed::Yes(layout.ok().and_then(Result::ok)));
 }
 
+fn declined(e: anyhow::Error) -> anyhow::Error {
+    use ashpd::desktop::ResponseError::Cancelled;
+    match e.downcast_ref::<ashpd::Error>() {
+        Some(ashpd::Error::Response(Cancelled)) => Final::error("screen sharing was declined"),
+        _ => e,
+    }
+}
+
 impl Cast {
     fn start(runtime: &tokio::runtime::Runtime) -> Result<Self> {
         let started = runtime
             .block_on(async { tokio::time::timeout(CONSENT_TIMEOUT, start_session()).await })
-            .context("no answer to the screen sharing dialog")??;
+            .map_err(|_| Final::error("no answer to the screen sharing dialog"))?
+            .map_err(declined)?;
         let session = Arc::new(started.session);
         let closed = Arc::new(Mutex::new(Closed::No));
         let (ready, is_ready) = tokio::sync::oneshot::channel();
@@ -254,10 +289,12 @@ impl Cast {
         let (commands, receiver) = pw::channel::channel();
         let fd = started.fd;
         let (tx, start_result) = mpsc::channel();
+        let lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = lost.clone();
         let thread = std::thread::Builder::new()
             .name("pipewire".into())
             .spawn(move || {
-                if let Err(e) = pipewire_thread(fd, specs, receiver, &tx) {
+                if let Err(e) = pipewire_thread(fd, specs, receiver, &tx, lost_flag) {
                     let _ = tx.send(Err(e));
                 }
             })?;
@@ -271,6 +308,7 @@ impl Cast {
             all_named,
             layout,
             closed,
+            lost,
             watcher,
             session,
             warmed_up: false,
@@ -313,13 +351,18 @@ impl Cast {
         while !self.is_open() {
             if let Closed::Yes(layout) = &*self.closed.lock().unwrap_or_else(|e| e.into_inner()) {
                 let layout = layout.as_ref().context("the compositor is gone")?;
-                ensure!(
-                    *layout != self.layout,
-                    "screen sharing was stopped; start wayrecall again to resume"
-                );
-                return Ok(true);
+                // PipeWire itself going away ends the session too.
+                if self.lost.load(Ordering::Relaxed) || *layout != self.layout {
+                    return Ok(true);
+                }
+                return Err(Final::error(
+                    "screen sharing was stopped; start wayrecall again to resume",
+                ));
             }
             std::thread::sleep(POLL);
+        }
+        if self.lost.load(Ordering::Relaxed) {
+            return Ok(true);
         }
         let layout = current_layout()?;
         self.report_uncaptured(&layout);
@@ -390,6 +433,43 @@ impl PortalBackend {
     }
 }
 
+fn wait_for_pipewire() {
+    let dir = ["PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR"]
+        .iter()
+        .find_map(|name| std::env::var_os(name).filter(|v| !v.is_empty()));
+    let Some(dir) = dir else { return };
+    let socket = PathBuf::from(dir).join("pipewire-0");
+    let deadline = std::time::Instant::now() + PIPEWIRE_TIMEOUT;
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        if std::time::Instant::now() > deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // The portal and the compositor reconnect on their own time.
+    std::thread::sleep(PIPEWIRE_SETTLE);
+}
+
+impl PortalBackend {
+    /// PipeWire and the compositor may need a while to come back. Trying too
+    /// soon is worse than waiting: a failed start uses up the restore token.
+    fn start_again(&self, lost: bool) -> Result<Cast> {
+        if lost {
+            wait_for_pipewire();
+        }
+        for _ in 1..START_ATTEMPTS {
+            match Cast::start(&self.runtime) {
+                Err(e) if e.downcast_ref::<Final>().is_none() => {
+                    eprintln!("not yet: {e:#}");
+                    std::thread::sleep(START_PAUSE);
+                }
+                done => return done,
+            }
+        }
+        Cast::start(&self.runtime)
+    }
+}
+
 impl Drop for PortalBackend {
     fn drop(&mut self) {
         if let Some(cast) = self.cast.take() {
@@ -423,11 +503,12 @@ impl Backend for PortalBackend {
                 }
                 continue;
             }
-            eprintln!("screens changed, starting the capture again");
+            eprintln!("screens or PipeWire changed, starting the capture again");
+            let lost = cast.lost.load(Ordering::Relaxed);
             if let Some(cast) = self.cast.take() {
                 cast.stop(&self.runtime);
             }
-            self.cast = Some(Cast::start(&self.runtime)?);
+            self.cast = Some(self.start_again(lost)?);
         }
         Err(anyhow!("the screens keep changing, giving up"))
     }
@@ -700,6 +781,7 @@ fn pipewire_thread(
     specs: Vec<StreamSpec>,
     receiver: pw::channel::Receiver<Command>,
     started: &mpsc::Sender<Result<()>>,
+    lost: Arc<AtomicBool>,
 ) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
@@ -707,6 +789,15 @@ fn pipewire_thread(
     let core = context
         .connect_fd_rc(fd, None)
         .context("connecting to PipeWire")?;
+    let _core_listener = core
+        .add_listener_local()
+        .error(move |id, _, code, _| {
+            // On the core itself; streams report their own errors.
+            if id == pw::core::PW_ID_CORE && code == -rustix::io::Errno::PIPE.raw_os_error() {
+                lost.store(true, Ordering::Relaxed);
+            }
+        })
+        .register();
 
     let format = format_param()?;
     let mut slots = Vec::new();

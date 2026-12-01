@@ -21,7 +21,7 @@ run() { "$bin" run --verbose --keep-all --interval 0.3 "$@" >"$work/log" 2>&1; }
 unlock() { printf '%s\n' "$pass" | "$bin" "$@"; }
 total() { unlock list --level full --from 2020-01-01 --to 2099-01-01 2>/dev/null | wc -l; }
 
-"$bin" shot >"$work/log" 2>&1; [ $? = 1 ] && grep -q 'wayrecall init' "$work/log"; check $? "no archive: says to run init"
+"$bin" shot >"$work/log" 2>&1; [ $? = 3 ] && grep -q 'wayrecall init' "$work/log"; check $? "no archive: says to run init"
 "$bin" init </dev/null >"$work/log" 2>&1; [ $? = 1 ] && [ ! -e "$arch" ]; check $? "init without a terminal creates nothing"
 out=$(python3 -I "$here/pty-init.py" - "$bin" init); check $? "init"
 IFS='|' read -r pass recovery echoed <<<"$out"
@@ -81,7 +81,7 @@ check $? "the last picture kept is the current screen"
 now=$(total); "$bin" retention --apply | grep -q '^0 packs deleted' && [ "$(total)" = "$now" ]; check $? "nothing recent is deleted"
 before=$(total)
 "$bin" run --verbose --keep-all --interval 0.3 >"$work/log" 2>&1 & p=$!; sleep 1.5
-"$bin" run --verbose >"$work/two" 2>&1; [ $? = 1 ] && grep -q already "$work/two"; check $? "a second recorder is refused"
+"$bin" run --verbose >"$work/two" 2>&1; [ $? = 3 ] && grep -q already "$work/two"; check $? "a second recorder is refused"
 [ "$(total)" = "$before" ]; check $? "readable while recording"
 "$bin" status >"$work/two"; grep -q 'being recorded' "$work/two"; check $? "status shows what is being recorded"
 sleep 1; kill -KILL $p; wait $p 2>/dev/null; n=$(grep -c '^HEADLESS-1 [0-9]' "$work/log")

@@ -27,6 +27,16 @@ wayrecall verify [--deep]               # --deep also decrypts everything
 wayrecall change-passphrase
 ```
 
+To record in the background from every login (systemd user service):
+
+```
+install -D target/release/wayrecall ~/.local/bin/wayrecall   # not from the build folder
+~/.local/bin/wayrecall service install [--interval 5]
+wayrecall service start | stop | status | remove
+```
+
+Stopping the sharing from the desktop's panel, or declining the dialog, stops the service until `service start` or the next login; a crash restarts it. If it ends on an error a desktop notification says so. It has no network access and its memory is kept out of swap. Installing also adds a desktop file, so that the portal knows wayrecall by name and its consent holds from any terminal.
+
 Reading commands ask for the passphrase (`--recovery` for the recovery key). What is being recorded can be read once its 10-minute slot is over or recording stops.
 
 A screen that did not change is stored again only every 5 minutes; a tiny change (a caret, a clock) at most every 30 seconds, so the last 30 seconds of tiny changes are lost when recording stops. `--keep-all` stores every full picture. `--verbose` prints a line per capture: in a visible terminal those lines change the screen and defeat this. A reduced picture is stored at most once a minute.
@@ -45,6 +55,9 @@ dev/run cargo build --release
 dev/run cargo test --workspace
 dev/run dev/test-sway.sh     # headless end-to-end test, needs the release build
 PODMAN_ARGS="--tmpfs /small:size=3m" dev/run dev/test-archive.sh   # the archive, full disk included
+
+podman build -t wayrecall-service -f dev/service/Containerfile dev/service
+dev/service/test.sh          # the systemd service; run on the host
 
 podman build -t wayrecall-gnome -f dev/gnome/Containerfile dev/gnome
 IMAGE=wayrecall-gnome dev/run dev/gnome/test.sh   # same, on headless GNOME
@@ -67,6 +80,7 @@ The Sway test covers all eight output transforms on each backend. Scaling, hotpl
 
 - Portal streams need shared-memory buffers; a compositor offering only DMA-BUF (niri 26.04) fails.
 - GNOME ends the portal session whenever a screen changes rotation or scale. Wayrecall restarts it with the restore token. If the session ends with an unchanged layout, it is taken as a deliberate stop and wayrecall exits.
+- A restart of PipeWire is told apart from a stop, and recording resumes.
 - Because of that, a stop made during a layout change is not recognised, and a session the compositor ends for another reason makes wayrecall exit.
 - If a screen is missing when the session restarts, the portal shows the dialog again.
 - A replugged screen is captured again only once every screen of the session is back.
