@@ -101,6 +101,25 @@ start unplug 16; layout Meta-0:0,0,1,0,1; sleep 3; a=$(ls "$out"/*-Meta-1.jpg | 
 both; sleep 2; paint '#8010e0'; dialog_open && d=1 || d=0; finish
 [ $rc$d = 00 ]; check $? "replugged without dialog"; same "$work/unplug" "after replug"
 
+# Session lock, through a mocked logind.
+m() { gdbus call --system -d org.freedesktop.login1 -o "$1" -m "$2" "${@:3}" >/dev/null; }
+sess=/org/freedesktop/login1/session/test
+m /org/freedesktop/login1 org.freedesktop.DBus.Mock.AddObject "$sess" org.freedesktop.login1.Session "{'LockedHint': <false>}" "@a(ssss) []"
+m /org/freedesktop/login1 org.freedesktop.DBus.Mock.AddObject /org/freedesktop/login1/user/self org.freedesktop.login1.User "{'Display': <('test', objectpath '$sess')>}" "@a(ssss) []"
+locked() { m "$sess" org.freedesktop.DBus.Properties.Set org.freedesktop.login1.Session LockedHint "<$1>"; }
+start lock 10; locked true; sleep 2; a=$(ls "$out" | wc -l); sleep 3; b=$(ls "$out" | wc -l)
+timeout 20 "$bin" shot >"$work/shot" 2>&1; [ $? = 1 ] && grep -q 'screen is locked' "$work/shot"; check $? "shot refuses when locked"
+locked false; finish; c=$(ls "$out" | wc -l)
+[ "$a" = "$b" ] && [ "$a" -gt 0 ] && [ "$c" -gt "$b" ] && [ $rc = 0 ]; check $? "paused while locked ($a, $b, $c)"
+grep -q 'capture paused' "$work/log" && grep -q 'capture resumed' "$work/log"; check $? "pause and resume are reported"
+! grep -q 'NOT captured' "$work/log"; check $? "control: no warning with every screen chosen"
+
+# Only one screen chosen: the other one must be reported.
+mv "$HOME/.local/state/wayrecall/portal-token" "$work/token"
+timeout 60 "$bin" shot >"$work/log" 2>&1 & pid=$!
+python3 -I "$here/consent.py" 1; finish
+[ $rc = 0 ] && grep -q '^Meta-0 ' "$work/log" && grep -q 'Meta-1 is connected but NOT captured' "$work/log" && ! grep -q '^Meta-1 [0-9]' "$work/log"; check $? "unchosen screen is reported"
+
 start stop 30; before=$(date +%s); ev 'Main.panel.statusArea.screenSharing._stopSharing()' >/dev/null; finish
 [ $rc = 1 ] && [ $(($(date +%s) - before)) -lt 6 ] && grep -q 'sharing was stopped' "$work/log"; check $? "stop from the panel ends the run"
 timeout 20 "$bin" shot >"$work/log" 2>&1; check $? "can be started again after a stop"

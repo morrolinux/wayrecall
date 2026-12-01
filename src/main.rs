@@ -1,4 +1,5 @@
 mod capture;
+mod lock;
 
 use std::fs;
 use std::io::Write;
@@ -98,13 +99,35 @@ fn run(options: Options, interval: Duration, count: Option<u64>) -> Result<()> {
     }
     let mut backend = capture::open(options.backend)?;
     eprintln!("backend: {}", backend.name());
+    let mut lock = lock::LockMonitor::new()?;
+    let mut paused = false;
     let mut round = 0;
     let mut next = Instant::now();
     loop {
+        if lock.is_locked() {
+            ensure!(!interval.is_zero(), "the screen is locked");
+            if !paused {
+                eprintln!("screen locked, capture paused");
+                paused = true;
+            }
+            wait_for_next(&mut next, interval);
+            continue;
+        }
+        if paused {
+            eprintln!("screen unlocked, capture resumed");
+            paused = false;
+        }
         let started = Instant::now();
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
         let shots = backend.capture(&options.outputs)?;
         let captured = started.elapsed();
+        // Locked in the meantime: these may already show the lock screen. The
+        // check above takes over in the next round.
+        if lock.is_locked() {
+            ensure!(!interval.is_zero(), "the screen is locked");
+            wait_for_next(&mut next, interval);
+            continue;
+        }
         if shots.is_empty() {
             eprintln!("no matching screen");
         }
@@ -146,14 +169,18 @@ fn run(options: Options, interval: Duration, count: Option<u64>) -> Result<()> {
             }
             return Ok(());
         }
-        // Skip missed slots instead of firing a burst after a suspend.
-        next += interval;
-        let now = Instant::now();
-        if next < now {
-            next = now;
-        }
-        std::thread::sleep(next - now);
+        wait_for_next(&mut next, interval);
     }
+}
+
+/// Skips missed slots instead of firing a burst after a suspend.
+fn wait_for_next(next: &mut Instant, interval: Duration) {
+    *next += interval;
+    let now = Instant::now();
+    if *next < now {
+        *next = now;
+    }
+    std::thread::sleep(*next - now);
 }
 
 fn encode(image: &RgbImage, quality: u8) -> Result<Vec<u8>> {

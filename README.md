@@ -46,7 +46,7 @@ IMAGE=wayrecall-gnome dev/run dev/gnome/test.sh   # same, on headless GNOME
 | GNOME 50.6 (headless, 2 screens, software rendering; Intel laptop, 1 screen) | not exposed | not exposed | yes |
 | KDE Plasma, Hyprland, COSMIC | not tested | not tested | not tested |
 
-The GNOME test answers the real consent dialog and covers two screens, restart without dialog, rotations, scaling, unplugging and replugging a screen, and stopping from the panel. On GNOME the first start shows a dialog: tick every screen and keep "Remember this selection" on.
+The GNOME test answers the real consent dialog and covers two screens, restart without dialog, rotations, scaling, unplugging and replugging a screen, stopping from the panel, and pausing on a (mocked) session lock. On GNOME the first start shows a dialog: tick every screen and keep "Remember this selection" on.
 
 The Sway test covers all eight output transforms on each backend. Scaling, hotplug and powered-off screens are covered for `ext` and `wlr` only.
 
@@ -57,5 +57,6 @@ The Sway test covers all eight output transforms on each backend. Scaling, hotpl
 - Because of that, a stop made during a layout change is not recognised, and a session the compositor ends for another reason makes wayrecall exit.
 - If a screen is missing when the session restarts, the portal shows the dialog again.
 - A replugged screen is captured again only once every screen of the session is back.
-- Screens added after a portal session starts are not picked up.
+- Screens added after a portal session starts are not picked up; a message says so.
+- Capture pauses while logind reports the session as locked (`LockedHint`). Where the lock screen does not set it, or without logind, the lock screen is captured too.
 - Portal streams are named by logical position; ambiguous ones become `stream-N`.

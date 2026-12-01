@@ -59,6 +59,10 @@ struct Cast {
     /// Screens unplugged since the cast started. Their stream stays open but
     /// only holds an old picture, even once they are back.
     gone: Vec<String>,
+    /// Connected screens that are not part of the session, already reported.
+    reported: Vec<String>,
+    /// Every stream was matched to a screen.
+    all_named: bool,
     layout: Layout,
     closed: Arc<Mutex<Closed>>,
     watcher: tokio::task::JoinHandle<()>,
@@ -241,11 +245,12 @@ impl Cast {
 
         let layout = current_layout()?;
         let specs = name_streams(&started.streams, &layout);
-        let screens = specs
+        let screens: Vec<String> = specs
             .iter()
             .map(|s| s.output.clone())
             .filter(|name| layout.iter().any(|o| o.name == *name))
             .collect();
+        let all_named = screens.len() == specs.len();
         let (commands, receiver) = pw::channel::channel();
         let fd = started.fd;
         let (tx, start_result) = mpsc::channel();
@@ -262,6 +267,8 @@ impl Cast {
             thread: Some(thread),
             screens,
             gone: Vec::new(),
+            reported: Vec::new(),
+            all_named,
             layout,
             closed,
             watcher,
@@ -315,6 +322,7 @@ impl Cast {
             std::thread::sleep(POLL);
         }
         let layout = current_layout()?;
+        self.report_uncaptured(&layout);
         let present = |name: &String| layout.iter().any(|o| o.name == *name);
         for name in &self.screens {
             if !present(name) && !self.gone.contains(name) {
@@ -324,6 +332,35 @@ impl Cast {
         // With a screen still missing the token is refused and the dialog
         // would show up, so wait until all of them are back.
         Ok(!self.gone.is_empty() && self.screens.iter().all(present))
+    }
+
+    /// A screen the user did not pick, or connected later, is not captured:
+    /// say so once each time it appears.
+    fn report_uncaptured(&mut self, layout: &Layout) {
+        self.reported
+            .retain(|name| layout.iter().any(|o| o.name == *name));
+        // With unnamed streams there is no telling which screens are missing.
+        if !self.all_named {
+            return;
+        }
+        for output in layout {
+            if self.screens.contains(&output.name) || self.reported.contains(&output.name) {
+                continue;
+            }
+            let how = token_path()
+                .map(|p| {
+                    format!(
+                        "; to choose again, stop, delete {} and restart",
+                        p.display()
+                    )
+                })
+                .unwrap_or_default();
+            eprintln!(
+                "{} is connected but NOT captured: it was not chosen in the dialog{how}",
+                output.name
+            );
+            self.reported.push(output.name.clone());
+        }
     }
 
     fn capture(&mut self) -> Result<Vec<Shot>> {
