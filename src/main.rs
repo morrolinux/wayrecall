@@ -113,6 +113,10 @@ struct Options {
     /// the archive.
     #[arg(long, value_name = "DIR", conflicts_with = "dry_run")]
     debug_plain: Option<PathBuf>,
+    /// Print a line for every capture. On a visible terminal this changes the
+    /// screen, so that every picture is different and gets stored.
+    #[arg(long, short)]
+    verbose: bool,
     /// Store every picture, even when nothing changed.
     #[arg(long)]
     keep_all: bool,
@@ -425,6 +429,10 @@ fn capture_loop(
     // Only now: while the dialog is open the default signal action is right.
     let stop = Stop::new()?;
     let mut lock = lock::LockMonitor::new()?;
+    let verbose = options.verbose || interval.is_zero();
+    if !verbose {
+        eprintln!("recording; Ctrl+C to stop");
+    }
     let mut paused = false;
     let mut round = 0;
     let mut next = Instant::now();
@@ -470,17 +478,21 @@ fn capture_loop(
             });
             match done {
                 Ok(done) => {
-                    println!("{} {done}", shot.output);
+                    if verbose {
+                        println!("{} {done}", shot.output);
+                    }
                     saved += 1;
                 }
                 Err(e) => eprintln!("{}: {e:#}", shot.output),
             }
         }
-        eprintln!(
-            "capture {} ms, total {} ms",
-            captured.as_millis(),
-            started.elapsed().as_millis()
-        );
+        if verbose {
+            eprintln!(
+                "capture {} ms, total {} ms",
+                captured.as_millis(),
+                started.elapsed().as_millis()
+            );
+        }
         round += 1;
         if count.is_some_and(|c| round >= c) {
             if saved == 0 {

@@ -318,6 +318,15 @@ pub fn describe(path: &Path) -> Result<Closed> {
     })
 }
 
+/// The head of a pack, closed or not.
+pub fn head(path: &Path) -> Result<Head> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take((MAGIC.len() + 4 + MAX_HEAD) as u64)
+        .read_to_end(&mut bytes)?;
+    Scan::new(&bytes).head()
+}
+
 struct Scan<'a> {
     bytes: &'a [u8],
     at: usize,

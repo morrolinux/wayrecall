@@ -29,7 +29,7 @@ wayrecall change-passphrase
 
 Reading commands ask for the passphrase (`--recovery` for the recovery key). What is being recorded can be read once its 10-minute slot is over or recording stops.
 
-A screen that did not change is stored again only every 5 minutes; a tiny change (a caret, a clock) at most every 30 seconds, so the last 30 seconds of tiny changes are lost when recording stops. `--keep-all` stores every full picture. A reduced picture is stored at most once a minute.
+A screen that did not change is stored again only every 5 minutes; a tiny change (a caret, a clock) at most every 30 seconds, so the last 30 seconds of tiny changes are lost when recording stops. `--keep-all` stores every full picture. `--verbose` prints a line per capture: in a visible terminal those lines change the screen and defeat this. A reduced picture is stored at most once a minute.
 
 Retention counts whole UTC days and is applied 5 minutes after recording starts, then hourly. It trusts the system clock: one set far ahead deletes everything listed as old. Deleted files are not overwritten on disk.
 

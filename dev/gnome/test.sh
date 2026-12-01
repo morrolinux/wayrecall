@@ -66,7 +66,7 @@ print('diff %.2f'%d); sys.exit(0 if d<4 else 1)
 P
 }
 same() { local s r; for s in Meta-0 Meta-1; do r=$(compare "$1" "$s"); check $? "$2 $s ($r)"; done; }
-start() { out=$work/$1; timeout 90 "$bin" run --interval 1 --count "$2" --quality 95 --debug-plain "$out" >"$work/log" 2>&1 & pid=$!; sleep 4; }
+start() { out=$work/$1; timeout 90 "$bin" run --verbose --interval 1 --count "$2" --quality 95 --debug-plain "$out" >"$work/log" 2>&1 & pid=$!; sleep 4; }
 finish() { wait $pid; rc=$?; }
 
 "$bin" probe

@@ -74,7 +74,7 @@ $bin shot --dry-run >"$work/log" 2>&1; grep -q 'backend: ext' "$work/log"; check
 
 # Hotplug while running.
 for b in ext wlr; do
-  $bin run --dry-run --backend $b --interval 0.5 --count 14 >"$work/hot" 2>"$work/hot.err" & p=$!
+  $bin run --verbose --dry-run --backend $b --interval 0.5 --count 14 >"$work/hot" 2>"$work/hot.err" & p=$!
   sleep 1.5; swaymsg -q create_output; sleep 2; new=$(swaymsg -t get_outputs -r | grep -o '"name": "HEADLESS-[0-9]*"' | tail -1 | grep -o 'HEADLESS-[0-9]*')
   swaymsg -q output "$new" unplug; wait $p; rc=$?
   n=$(grep -c "^$new " "$work/hot"); t=$(tail -2 "$work/hot" | grep -c "^$new ")
@@ -99,7 +99,7 @@ if [ $rc = 0 ]; then
 fi
 ls -l "$HOME/.local/state/wayrecall" 2>/dev/null
 # Content that changes while the stream runs must show up.
-rm -rf "$work/out"; timeout 60 $bin run --backend portal --interval 2 --count 3 --quality 95 --debug-plain "$work/out" >"$work/log" 2>&1 & p=$!
+rm -rf "$work/out"; timeout 60 $bin run --verbose --backend portal --interval 2 --count 3 --quality 95 --debug-plain "$work/out" >"$work/log" 2>&1 & p=$!
 sleep 3; swaymsg -q "output * bg #00ff00 solid_color"; wait $p; rc=$?
 set -- "$work"/out/*.jpg
 if [ $rc = 0 ] && [ $# -ge 3 ]; then

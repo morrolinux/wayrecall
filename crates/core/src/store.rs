@@ -5,6 +5,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::de::DeserializeOwned;
@@ -275,6 +276,19 @@ impl Store {
             }
         }
         Ok(old)
+    }
+
+    /// Packs being written, or left open by a crash: level, size and time of
+    /// the last write.
+    pub fn open_packs(&self) -> Result<Vec<(Level, u64, SystemTime)>> {
+        let mut open = Vec::new();
+        for path in names(&self.path("open"), "pack")? {
+            // It may be closed and moved at any moment.
+            if let (Ok(head), Ok(meta)) = (pack::head(&path), fs::metadata(&path)) {
+                open.push((head.level, meta.len(), meta.modified()?));
+            }
+        }
+        Ok(open)
     }
 
     /// Checks every pack listed in the manifests, without any key.

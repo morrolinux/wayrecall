@@ -271,6 +271,19 @@ pub fn status(location: &Location) -> Result<()> {
             println!("  from {first} to {last} (UTC days)");
         }
     }
+    status_open(&store)
+}
+
+/// Says what cannot be seen yet.
+fn status_open(store: &Store) -> Result<()> {
+    for (level, size, written) in store.open_packs()? {
+        println!(
+            "  {}: {:.1} MiB being recorded, last write {}; readable when its 10 minutes are over",
+            level.name(),
+            size as f64 / 1_048_576.0,
+            jiff::Zoned::try_from(written)?.strftime("%T")
+        );
+    }
     Ok(())
 }
 
@@ -315,6 +328,9 @@ pub fn list(location: &Location, unlock: &Unlock, period: &Period) -> Result<()>
         );
     }
     eprintln!("{} records", found.len());
+    if !store.open_packs()?.is_empty() {
+        eprintln!("the 10 minutes being recorded are not shown yet");
+    }
     report(&problems);
     ensure!(problems.is_empty(), "{} unreadable packs", problems.len());
     Ok(())
