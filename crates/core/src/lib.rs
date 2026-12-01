@@ -14,6 +14,7 @@ pub mod passphrase;
 pub mod record;
 pub mod retention;
 pub mod signed;
+pub mod speech;
 pub mod store;
 pub mod text;
 pub mod time;

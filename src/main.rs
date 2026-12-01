@@ -1,10 +1,13 @@
 mod archive;
+mod audio;
 mod capture;
 mod dedup;
+mod listening;
 mod lock;
 mod prompt;
 mod reading;
 mod service;
+mod speech_model;
 
 use std::fs;
 use std::io::Write;
@@ -18,19 +21,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
 use archive::{Location, Period, Unlock};
+use audio::{Audio, Source};
 use capture::pixels::RgbImage;
 use capture::wayland::Protocol;
 use capture::{BackendChoice, Final};
 use clap::{Args, Parser, Subcommand};
 use dedup::{Dedup, Fingerprint};
+use listening::{Listening, Said};
 use reading::{Page, Reading};
 use rustix::process::{setrlimit, Resource, Rlimit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+use wayrecall_audio::Piece;
 use wayrecall_core::pack::Level;
 use wayrecall_core::record::Info;
 use wayrecall_core::store::Recorder;
-use wayrecall_core::text;
+use wayrecall_core::{speech, text};
 
 #[derive(Parser)]
 #[command(
@@ -110,11 +116,27 @@ enum Command {
         #[command(flatten)]
         change: archive::RetentionChange,
     },
+    /// Turn the recording of audio off and on again, without restarting.
+    Audio {
+        #[arg(value_enum)]
+        state: OnOff,
+    },
+    /// The model that writes down what is said.
+    Speech {
+        #[command(subcommand)]
+        action: speech_model::Action,
+    },
     /// Replace the passphrase.
     ChangePassphrase {
         #[command(flatten)]
         unlock: Unlock,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 #[derive(Args)]
@@ -137,6 +159,12 @@ struct Options {
     /// Threads reading text, at the lowest priority.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=16))]
     ocr_threads: u8,
+    /// Also record audio: mic, system or both. Other people are recorded too.
+    #[arg(long, value_enum, value_delimiter = ',', conflicts_with_all = ["dry_run", "debug_plain"])]
+    audio: Vec<Source>,
+    /// Do not write down what is said.
+    #[arg(long)]
+    no_transcription: bool,
     /// Print a line for every capture. On a visible terminal this changes the
     /// screen, so that every picture is different and gets stored.
     #[arg(long, short)]
@@ -181,7 +209,10 @@ fn command() -> Result<()> {
     match cli.command {
         Command::Probe => probe(),
         Command::Init => archive::init(location),
-        Command::Shot { options } => run(location, options, Duration::ZERO, Some(1)),
+        Command::Shot { options } => {
+            ensure!(options.audio.is_empty(), "audio is recorded by `run`");
+            run(location, options, Duration::ZERO, Some(1))
+        }
         Command::Run {
             options,
             interval,
@@ -206,6 +237,8 @@ fn command() -> Result<()> {
         Command::Verify { unlock, deep } => archive::verify(location, &unlock, deep),
         Command::Service { action } => service::run(&action, location),
         Command::Retention { change } => archive::retention(location, &change),
+        Command::Audio { state } => audio::switch(state == OnOff::On),
+        Command::Speech { action } => speech_model::run(&action),
         Command::ChangePassphrase { unlock } => archive::change_passphrase(location, &unlock),
     }
 }
@@ -224,6 +257,9 @@ struct ArchiveSink {
     thin: Dedup,
     /// Absent with --no-ocr.
     reading: Option<Reading>,
+    /// Absent without --audio.
+    audio: Option<Audio>,
+    listening: Option<Listening>,
     next_expiry: Instant,
 }
 
@@ -232,6 +268,8 @@ const THIN_SIDE: u32 = 1280;
 const THIN_QUALITY: u8 = 60;
 /// Deleting waits for the clock to be set after boot.
 const FIRST_EXPIRY: Duration = Duration::from_secs(5 * 60);
+/// How long what was said last may hold up stopping.
+const LISTENING_TIME: Duration = Duration::from_secs(6);
 /// How long the text of the last pictures may hold up stopping.
 const READING_TIME: Duration = Duration::from_secs(8);
 const EXPIRY_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -282,6 +320,13 @@ impl ArchiveSink {
                 store_text(&mut self.recorder, page)?;
             }
         }
+        let sounds = self.audio.as_mut().map(Audio::sounds).unwrap_or_default();
+        self.store_sounds(sounds)?;
+        if let Some(listening) = &self.listening {
+            for said in listening.said() {
+                store_speech(&mut self.recorder, said)?;
+            }
+        }
         self.recorder.tick(now)?;
         if Instant::now() >= self.next_expiry {
             self.next_expiry = Instant::now() + EXPIRY_EVERY;
@@ -295,8 +340,35 @@ impl ArchiveSink {
         Ok(())
     }
 
+    fn store_sounds(&mut self, sounds: Vec<(Source, Piece)>) -> Result<()> {
+        for (source, piece) in sounds {
+            let info = Info {
+                unix_ms: piece.unix_ms,
+                media: wayrecall_audio::MEDIA.into(),
+                source: source.name().into(),
+            };
+            self.recorder.record(Level::Audio, info, &piece.file)?;
+            if let Some(listening) = &self.listening {
+                listening.submit(source, piece);
+            }
+        }
+        Ok(())
+    }
+
     fn finish(mut self) -> Result<()> {
         let mut stored = Ok(());
+        if let Some(audio) = self.audio.take() {
+            stored = stored.and(self.store_sounds(audio.finish()));
+        }
+        if let Some(listening) = self.listening.take() {
+            let (all, skipped) = listening.finish(LISTENING_TIME);
+            for said in all {
+                stored = stored.and(store_speech(&mut self.recorder, said));
+            }
+            if skipped > 0 {
+                eprintln!("{skipped} pieces of audio were stored but not written down");
+            }
+        }
         if let Some(reading) = self.reading.take() {
             let skipped = reading.skipped();
             if skipped > 0 {
@@ -320,7 +392,25 @@ impl ArchiveSink {
             full.reset();
         }
         self.thin.reset();
+        if let Some(audio) = &mut self.audio {
+            audio.pause(true);
+        }
     }
+
+    fn resumed(&mut self) {
+        if let Some(audio) = &mut self.audio {
+            audio.pause(false);
+        }
+    }
+}
+
+fn store_speech(recorder: &mut Recorder, said: Said) -> Result<()> {
+    let info = Info {
+        unix_ms: said.said.first().map_or(0, |u| u.unix_ms),
+        media: speech::MEDIA.into(),
+        source: said.source.name().into(),
+    };
+    recorder.record(Level::Text, info, &speech::encode(said.said)?)
 }
 
 fn store_text(recorder: &mut Recorder, page: Page) -> Result<()> {
@@ -376,8 +466,23 @@ impl Sink {
         if plain_swap() {
             eprintln!("swap does not look encrypted: screenshots in memory may end up on disk");
         }
+        let audio = (!options.audio.is_empty()).then(|| Audio::new(&options.audio));
+        let mut listening = None;
+        if audio.is_some() && !options.no_transcription {
+            match speech_model::dir().and_then(Listening::start) {
+                Ok(started) => listening = Some(started),
+                Err(e) => eprintln!(
+                    "what is said will not be written down: {e:#}; `wayrecall speech download` installs the model"
+                ),
+            }
+        }
+        if audio.is_some() {
+            service::notify_audio(&options.audio);
+        }
         Ok(Self::Archive(Box::new(ArchiveSink {
             recorder,
+            audio,
+            listening,
             full: (!options.keep_all).then(|| Dedup::new(dedup::FULL)),
             thin: Dedup::new(dedup::THIN),
             reading: (!options.no_ocr)
@@ -408,6 +513,12 @@ impl Sink {
     fn paused(&mut self) {
         if let Self::Archive(archive) = self {
             archive.paused();
+        }
+    }
+
+    fn resumed(&mut self) {
+        if let Self::Archive(archive) = self {
+            archive.resumed();
         }
     }
 
@@ -547,6 +658,7 @@ fn capture_loop(
             eprintln!("screen unlocked, capture resumed");
             paused = false;
         }
+        sink.resumed();
         let started = Instant::now();
         let stamp = now_ms()?;
         let shots = backend.capture(&options.outputs)?;
@@ -555,6 +667,7 @@ fn capture_loop(
         // check above takes over in the next round.
         if lock.is_locked() {
             ensure!(!interval.is_zero(), "the screen is locked");
+            sink.paused();
             if stop.wait_for_next(&mut next, interval) {
                 return Ok(());
             }

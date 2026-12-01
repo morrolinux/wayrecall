@@ -1,0 +1,14 @@
+[package]
+name = "wayrecall-speech"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Finds speech in recorded sound and writes it down"
+
+[dependencies]
+anyhow = "1"
+sha2 = "0.11"
+wayrecall-onnx = { path = "../onnx" }
+
+[dev-dependencies]
+wayrecall-audio = { path = "../audio" }

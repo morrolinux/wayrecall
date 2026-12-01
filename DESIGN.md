@@ -117,6 +117,8 @@ Deduplicazione di `full`: un fotogramma identico si salva di nuovo solo ogni 5 m
 
 I livelli nascono **alla registrazione**: dopo, per creare le versioni ridotte servirebbe la chiave di lettura. La retention diventa così una semplice cancellazione di file, possibile senza chiavi.
 
+- I pacchetti `text` si chiudono 60 secondi dopo la fascia: il testo arriva in ritardo.
+- Il testo di uno schermo e quello di una traccia hanno tipi diversi: `application/x-wayrecall-text` e `application/x-wayrecall-speech` (orario d'inizio, durata, testo).
 - I record si scrivono uno alla volta: un arresto improvviso perde solo quello in corso.
 - L'elenco interno (orari, posizioni, hash di ogni record) è cifrato e permette di scaricare e verificare un solo record. Manca nei pacchetti recuperati dopo un arresto, che si leggono interi. Gli identificativi dei pacchetti sono casuali.
 - A fine fascia il pacchetto si chiude e diventa immutabile.
@@ -156,7 +158,7 @@ cattura → deduplicazione → OCR / trascrizione → cifratura → pacchetto �
 ```
 
 - Testo in chiaro solo in RAM: core dump disattivati, temporanei mai su disco. Lo swap non cifrato resta un rischio da segnalare all'avvio.
-- L'audio viene cifrato subito. Se la trascrizione resta indietro, l'audio in attesa sta in RAM; oltre un limite va in un file cifrato con una chiave solo in RAM, perso al riavvio. L'app può completare le trascrizioni mancanti dopo lo sblocco.
+- L'audio viene cifrato subito, in pezzi Ogg Opus fino a 30 secondi. Se la trascrizione resta indietro, i pezzi in attesa stanno in RAM, compressi, fino a 2 ore; oltre si saltano i più vecchi (restano salvati, senza testo). L'app potrà completare le trascrizioni mancanti dopo lo sblocco.
 - **Dimentica gli ultimi minuti**: il daemon può cancellare senza chiavi i pacchetti non ancora caricati. Il ritardo di caricamento è configurabile, predefinito 0: si carica appena la fascia si chiude. Dopo il caricamento serve una cancellazione su S3, se le credenziali la permettono, e uno storage ostile potrebbe ignorarla.
 - Pausa manuale, esclusione di app e indicatore.
 
@@ -250,6 +252,9 @@ Versioni lette da crates.io e dal changelog di age il 1 dicembre 2026:
 | Derivazione, hash | `hkdf` 0.13.0, `blake3` 1.8.9 | |
 | Indice | `rusqlite` 0.43.0 | `bundled-sqlcipher`, richiede OpenSSL 3 di sistema |
 | OCR | `ort` 2.0.0-rc.15, modelli PP-OCRv6 tiny | ONNX Runtime precompilato; isolato in `crates/ocr/src/engine.rs` |
+| Voce | Parakeet TDT v3 int8 e Silero VAD v6.2 con `ort` | scelto con misure |
+| Audio | `opus` 0.4.0, `ogg` 0.9.2 | libopus compilata e incorporata |
+| Scaricare il modello | `ureq` 3.5 (rustls) | solo `speech download`; il servizio resta senza rete |
 | Portachiavi | `secret-service` 6.0.0 | |
 | TPM (non prioritario) | `tss-esapi` 7.7.0, o credenziali systemd | l'accesso diretto richiede di solito il gruppo `tss`, che su questo PC l'utente non ha: da provare la via systemd |
 
@@ -275,7 +280,7 @@ Post-quantum: chi copia oggi i blocchi potrebbe decifrarli con un computer quant
 6. OCR, indice, ricerca.
 7. App.
 8. Storage S3, più PC, comando di controllo dei permessi.
-9. Audio e trascrizione. Il formato li prevede da subito; si può anticipare.
+9. Audio e trascrizione. Anticipata: fatta.
 10. Sblocco con portachiavi e TPM, facoltativo.
 
 Dopo il punto 3 wayrecall è usabile in locale con dati cifrati.

@@ -1,6 +1,6 @@
 # wayrecall
 
-Private, local screen and audio memory for any Wayland desktop. **Current state: screen capture into an encrypted local archive, with text search, read back from the command line.** Unchanged pictures are left out and old ones deleted. No audio yet.
+Private, local screen and audio memory for any Wayland desktop. **Current state: screen and audio capture into an encrypted local archive, with search of what was on the screen and of what was said, read back from the command line.** Unchanged pictures are left out and old ones deleted.
 
 The encryption has had no external review. Design and threat model: `DESIGN.md`. Pictures are encrypted as they are taken, with a public key: recording never needs the passphrase and cannot read what it wrote. Losing both the passphrase and the recovery key makes the archive unreadable.
 
@@ -32,11 +32,24 @@ Text is read on the PC, from every full picture stored, by a background thread a
 
 Building downloads a precompiled ONNX Runtime (checked by hash), and the program needs glibc 2.39. Recognition models: PP-OCRv6 tiny, Apache-2.0, see `crates/ocr/models`.
 
+Audio is recorded only when asked for, and **other people are recorded too**:
+
+```
+wayrecall speech download               # once: 670 MB, the model that writes down what is said
+wayrecall run --audio mic,system        # microphone, what the PC plays, or both
+wayrecall audio off | on                # also while recording, within a second
+wayrecall search WORDS --export DIR     # also what was said, with its sound
+```
+
+Tracks are separate, Opus at 24 kbit/s, in pieces of up to 30 seconds. Audio pauses while the screen is locked (the lock is checked at every capture, so up to one interval later); then, and when off, the microphone is closed. Silence takes no room. The desktop shows the microphone in use; nothing shows that the PC's own sound is recorded, so the service sends a notification when it starts. `audio off` lasts until `audio on` or the next login.
+
+What is said is written down on the PC, in 25 European languages recognised by themselves, at the lowest priority. The model takes about 1 GB of memory while somebody speaks and is dropped after 5 minutes of silence. Audio is kept 30 days and the transcript 90: `wayrecall retention --audio DAYS --text DAYS`. `--no-transcription` records the sound only. Without headphones the microphone hears the speakers too, and the same words are found twice. `speech download` is the only command that uses the network; `--from DIR` installs the files from a folder. Hashes are fixed in the program.
+
 To record in the background from every login (systemd user service):
 
 ```
 install -D target/release/wayrecall ~/.local/bin/wayrecall   # not from the build folder
-~/.local/bin/wayrecall service install [--interval 5]
+~/.local/bin/wayrecall service install [--interval 5] [--audio mic,system]
 wayrecall service start | stop | status | remove
 ```
 
@@ -52,7 +65,7 @@ For trying the capture: `wayrecall probe`, `wayrecall shot --dry-run`, and `--de
 
 ## Build and test
 
-Needs podman; nothing is installed on the host.
+Needs podman; nothing is installed on the host. Building needs CMake, for the Opus library it embeds (in the container).
 
 ```
 podman build -t wayrecall-dev -f dev/Containerfile dev
@@ -60,6 +73,8 @@ dev/run cargo build --release
 dev/run cargo test --workspace
 dev/run dev/test-sway.sh     # headless end-to-end test, needs the release build
 PODMAN_ARGS="--tmpfs /small:size=3m" dev/run dev/test-archive.sh   # the archive, full disk included
+
+dev/run dev/test-audio.sh    # audio; with the model in .cargo-home/models, the transcription too
 
 podman build -t wayrecall-service -f dev/service/Containerfile dev/service
 dev/service/test.sh          # the systemd service; run on the host
@@ -83,6 +98,7 @@ The Sway test covers all eight output transforms on each backend. Scaling, hotpl
 
 ## Known limits
 
+- Audio is not tested with Bluetooth headsets (opening their microphone may switch them to the low-quality call profile) or with changing devices.
 - Portal streams need shared-memory buffers; a compositor offering only DMA-BUF (niri 26.04) fails.
 - GNOME ends the portal session whenever a screen changes rotation or scale. Wayrecall restarts it with the restore token. If the session ends with an unchanged layout, it is taken as a deliberate stop and wayrecall exits.
 - A restart of PipeWire is told apart from a stop, and recording resumes.

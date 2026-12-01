@@ -1,0 +1,11 @@
+[package]
+name = "wayrecall-onnx"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "ONNX Runtime, set up the same way for text and speech"
+
+[dependencies]
+anyhow = "1"
+# A pre-release: pinned, its interface still changes.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls"] }

@@ -64,11 +64,10 @@ pub struct Ocr {
 impl Ocr {
     pub fn new(threads: usize) -> Result<Self> {
         ensure!((1..=64).contains(&threads), "between 1 and 64 threads");
-        let environment = engine::environment()?;
         Ok(Self {
-            detector: Detector::new(environment, threads)?,
+            detector: Detector::new(threads)?,
             recognizers: (0..threads)
-                .map(|_| Recognizer::new(environment))
+                .map(|_| Recognizer::new())
                 .collect::<Result<_>>()?,
             cache: Cache::default(),
             read: 0,

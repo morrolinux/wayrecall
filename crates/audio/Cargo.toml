@@ -1,0 +1,12 @@
+[package]
+name = "wayrecall-audio"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pieces of recorded sound as Ogg Opus files"
+
+[dependencies]
+anyhow = "1"
+ogg = "0.9"
+# Builds its own libopus.
+opus = "0.4"

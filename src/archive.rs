@@ -12,6 +12,7 @@ use jiff::{Timestamp, ToSpan};
 use wayrecall_core::account::Account;
 use wayrecall_core::manifest::Entry;
 use wayrecall_core::pack::Level;
+use wayrecall_core::speech;
 use wayrecall_core::store::{Found, NewStore, Problem, Reader, Recorder, Store};
 use wayrecall_index::{Hit, Index};
 
@@ -352,7 +353,7 @@ pub struct Search {
     /// Up to this time, or to the end of this day.
     #[arg(long)]
     to: Option<String>,
-    /// Also save the picture of each moment here, as plain files.
+    /// Also save the picture or the sound of each moment here, as plain files.
     #[arg(long, value_name = "DIR")]
     export: Option<PathBuf>,
 }
@@ -458,20 +459,29 @@ fn export_hits(reader: &Reader, hits: &[Hit], out: &Path) -> Result<()> {
             .find(|f| f.info.unix_ms >= hit.first)
             .or_else(|| on_screen(Level::Thin).find(|f| f.info.unix_ms >= hit.first))
             .or_else(|| on_screen(Level::Thin).next_back());
-        match picture.map(|f| Ok::<_, anyhow::Error>((file_name(f)?, reader.read(f)?))) {
-            Some(Ok((name, record))) => {
-                crate::write_private(out, &name, &record.data)?;
-                saved += 1;
-            }
-            Some(Err(e)) => eprintln!("{}: {e:#}", local(hit.first)?.strftime("%F %T")),
-            None => eprintln!(
-                "{}: no picture any more",
+        let mut wanted: Vec<&Found> = picture.into_iter().collect();
+        // Of what was heard, every piece it is in.
+        wanted.extend(on_screen(Level::Audio).filter(|f| {
+            f.info.unix_ms + wayrecall_audio::LONGEST_MS > hit.first && f.info.unix_ms <= hit.last
+        }));
+        if wanted.is_empty() {
+            eprintln!(
+                "{}: no picture or sound any more",
                 local(hit.first)?.strftime("%F %T")
-            ),
+            );
+        }
+        for f in wanted {
+            match file_name(f).and_then(|name| Ok((name, reader.read(f)?))) {
+                Ok((name, record)) => {
+                    crate::write_private(out, &name, &record.data)?;
+                    saved += 1;
+                }
+                Err(e) => eprintln!("{}: {e:#}", local(hit.first)?.strftime("%F %T")),
+            }
         }
     }
     eprintln!(
-        "{saved} pictures in {}, NOT encrypted: delete them when done",
+        "{saved} files in {}, NOT encrypted: delete them when done",
         out.display()
     );
     Ok(())
@@ -492,10 +502,10 @@ pub fn export(location: &Location, unlock: &Unlock, period: &Period, out: &Path)
     for f in &found {
         match reader.read(f) {
             Ok(record) => {
-                let data = if f.info.media == wayrecall_core::text::MEDIA {
-                    plain_text(&record.data)
-                } else {
-                    Ok(record.data.to_vec())
+                let data = match f.info.media.as_str() {
+                    wayrecall_core::text::MEDIA => plain_text(&record.data),
+                    speech::MEDIA => plain_speech(&record.data),
+                    _ => Ok(record.data.to_vec()),
                 };
                 match data {
                     Ok(data) => {
@@ -536,10 +546,23 @@ fn plain_text(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
+fn plain_speech(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = String::new();
+    for u in speech::decode(data)? {
+        out.push_str(&format!(
+            "{}  {}\n",
+            local(u.unix_ms)?.strftime("%T"),
+            printable(&u.text)
+        ));
+    }
+    Ok(out.into_bytes())
+}
+
 fn file_name(f: &Found) -> Result<String> {
     let extension = match f.info.media.as_str() {
         "image/jpeg" => "jpg",
-        "text/plain" | wayrecall_core::text::MEDIA => "txt",
+        "text/plain" | wayrecall_core::text::MEDIA | speech::MEDIA => "txt",
+        wayrecall_audio::MEDIA => "ogg",
         _ => "bin",
     };
     Ok(format!(

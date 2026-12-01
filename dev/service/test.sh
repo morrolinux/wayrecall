@@ -49,6 +49,15 @@ LC_ALL=C.UTF-8 foot -f 'DejaVu Sans Mono:size=14' sh -c "printf 'Documento riser
 printf '%s\n' "$pass" | "$bin" search riservato 4711 >log 2>&1; grep -q 'riservato' log; check $? "its text is found ($(grep -m1 riservato log | tr -s ' '))"
 ! journalctl --user -u wayrecall --no-pager | grep -q 'text will not be read'; check $? "no reading errors"
 
+# Audio, within the same limits.
+"$bin" service stop; dbus-monitor --session "interface='org.freedesktop.Notifications'" >mon 2>&1 & m=$!; sleep .5
+systemd-run --user -q --unit=pw pipewire; sleep 1; systemd-run --user -q --unit=wp wireplumber; sleep 3
+pw-cli create-node adapter '{ factory.name=support.null-audio-sink node.name=speakers media.class=Audio/Sink audio.position=[FL FR] object.linger=true }' >/dev/null; sleep 2
+"$bin" service install --interval 0.5 --audio system --no-ocr >log 2>&1; sleep 4; opusdec --quiet --rate 48000 /src/crates/speech/tests/parigini.ogg clip.wav; pw-cat -p clip.wav >/dev/null 2>&1; sleep 2; "$bin" service stop
+printf '%s\n' "$pass" | "$bin" list --level audio 2>/dev/null | grep -q 'system audio'; check $? "audio is recorded by the service"
+kill $m; grep -q 'Audio is being recorded' mon; check $? "it is announced"
+"$bin" service install --interval 0.5 >log 2>&1; sleep 3; ! pw-link -l | grep -q wayrecall; check $? "installing again without --audio turns it off"
+
 # A final error is not retried, and is announced.
 "$bin" service stop; mv $arch moved; dbus-monitor --session "interface='org.freedesktop.Notifications'" >mon 2>&1 & m=$!; sleep .5
 "$bin" service start; sleep 14

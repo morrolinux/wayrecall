@@ -357,12 +357,25 @@ impl NewPassphrase<'_> {
     }
 }
 
+/// Text is ready some time after what it was read from: its packs wait, as
+/// many small ones would be made otherwise.
+const TEXT_GRACE_MS: u64 = 60 * 1000;
+
+/// The oldest time slot whose pack stays open.
+fn oldest(level: Level, now: u64) -> u64 {
+    match level {
+        Level::Text => time::slot(now.saturating_sub(TEXT_GRACE_MS)),
+        _ => time::slot(now),
+    }
+}
+
 /// Writes the archive. Holds no key that can read it.
 pub struct Recorder {
     store: Store,
     device: Device,
     log: Log,
-    open: HashMap<Level, Writer>,
+    /// By level and time slot.
+    open: HashMap<(Level, u64), Writer>,
     epoch: Option<Epoch>,
     // Released when dropped.
     _lock: File,
@@ -469,28 +482,35 @@ impl Recorder {
 
     pub fn record(&mut self, level: Level, info: Info, data: &[u8]) -> Result<()> {
         let now = info.unix_ms;
-        if self.open.get(&level).is_some_and(|w| !w.accepts(now)) {
-            self.close(level)?;
-        }
-        if !self.open.contains_key(&level) {
+        let slot = time::slot(now);
+        // Not the later ones: this may just be late.
+        self.close_where(|l, s| l == level && s < oldest(l, now))?;
+        if !self.open.contains_key(&(level, slot)) {
             let epoch = self.epoch_for(&time::month(now))?;
             let dir = self.store.path("open");
             self.open
-                .insert(level, Writer::create_in(&dir, &epoch, level, now)?);
+                .insert((level, slot), Writer::create_in(&dir, &epoch, level, now)?);
         }
-        let writer = self.open.get_mut(&level).context("no open pack")?;
+        let writer = self.open.get_mut(&(level, slot)).context("no open pack")?;
         writer.append(info, data)
     }
 
     /// Closes the packs whose time slot is over, even with nothing to add.
     pub fn tick(&mut self, unix_ms: u64) -> Result<()> {
-        let over: Vec<Level> = self
+        // Later slots as well: the clock was set back.
+        let current = time::slot(unix_ms);
+        self.close_where(|level, slot| !(oldest(level, unix_ms)..=current).contains(&slot))
+    }
+
+    fn close_where(&mut self, which: impl Fn(Level, u64) -> bool) -> Result<()> {
+        let mut closing: Vec<(Level, u64)> = self
             .open
-            .iter()
-            .filter(|(_, w)| !w.accepts(unix_ms))
-            .map(|(level, _)| *level)
+            .keys()
+            .copied()
+            .filter(|(level, slot)| which(*level, *slot))
             .collect();
-        over.into_iter().try_for_each(|level| self.close(level))
+        closing.sort_unstable();
+        closing.into_iter().try_for_each(|key| self.close(key))
     }
 
     /// Deletes what is past its retention. The manifest keeps listing it.
@@ -518,12 +538,11 @@ impl Recorder {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        let levels: Vec<Level> = self.open.keys().copied().collect();
-        levels.into_iter().try_for_each(|level| self.close(level))
+        self.close_where(|_, _| true)
     }
 
-    fn close(&mut self, level: Level) -> Result<()> {
-        let Some(writer) = self.open.remove(&level) else {
+    fn close(&mut self, key: (Level, u64)) -> Result<()> {
+        let Some(writer) = self.open.remove(&key) else {
             return Ok(());
         };
         let to = self.store.pack_path(&writer.head().pack);

@@ -113,7 +113,10 @@ fn a_pack_closes_when_its_time_is_over() {
     add(&mut r, T, "a");
     r.tick(T + 599_999).unwrap();
     assert!(case.packs().is_empty());
-    r.tick(T + 600_000).unwrap();
+    // Text has another minute.
+    r.tick(T + 659_999).unwrap();
+    assert!(case.packs().is_empty());
+    r.tick(T + 660_000).unwrap();
     assert_eq!(case.packs().len(), 1);
     // Readable while the recorder is still running.
     assert_eq!(case.texts(), ["a"]);
@@ -124,7 +127,7 @@ fn a_crash_is_repaired_at_the_next_start() {
     let case = Case::new();
     let mut r = case.recorder();
     add(&mut r, T, "a");
-    add(&mut r, T + 600_000, "b");
+    add(&mut r, T + 700_000, "b");
     drop(r); // no finish: "b" stays open
     assert_eq!(list(&case.base.join("open")).len(), 1);
     let (r, notes) = Recorder::open(case.store()).unwrap();
@@ -345,4 +348,43 @@ fn retention_never_deletes_by_mistake() {
     fs::write(&stranger, b"mine").unwrap();
     assert_eq!(r.expire(T + 400 * DAY).unwrap().len(), 1);
     assert!(stranger.exists());
+}
+
+#[test]
+fn late_text_does_not_scatter() {
+    const MIN: u64 = 60_000;
+    const SLOT: u64 = 10 * MIN;
+    let case = Case::new();
+    let mut r = case.recorder();
+    let text = |r: &mut Recorder, at: u64| add(r, at, "x");
+    let slot = T / SLOT * SLOT + SLOT;
+    // What was read arrives late, between newer text.
+    for i in 0..10 {
+        text(&mut r, slot + i * 1000);
+        text(&mut r, slot - 10_000 + i * 1000);
+        r.tick(slot + i * 1000).unwrap();
+    }
+    assert_eq!(case.packs().len(), 0);
+    // The grace is over: the older pack closes, the newer one stays.
+    r.tick(slot + MIN).unwrap();
+    assert_eq!(case.packs().len(), 1);
+    // Later than that gets a pack of its own, and nothing is lost.
+    text(&mut r, slot - 5000);
+    r.tick(slot + MIN).unwrap();
+    assert_eq!(case.packs().len(), 2);
+    // Other levels do not wait.
+    let info = Info {
+        unix_ms: slot + 2 * MIN,
+        media: "text/plain".into(),
+        source: "s".into(),
+    };
+    r.record(Level::Full, info, b"x").unwrap();
+    r.tick(slot + SLOT).unwrap();
+    assert_eq!(case.packs().len(), 3);
+    // Nor does anything stay open when the clock is set back.
+    r.tick(slot - DAY).unwrap();
+    assert_eq!(case.packs().len(), 4);
+    r.finish().unwrap();
+    assert_eq!(case.packs().len(), 4);
+    assert!(case.store().verify().unwrap().is_empty());
 }

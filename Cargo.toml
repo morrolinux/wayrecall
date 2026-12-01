@@ -10,6 +10,7 @@ ashpd = { version = "0.14", default-features = false, features = ["tokio", "scre
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+libc = "0.2"
 pipewire = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 wayland-client = "0.31"
@@ -20,11 +21,15 @@ signal-hook = "0.3"
 jiff = "0.2"
 wayrecall-index = { path = "crates/index" }
 wayrecall-ocr = { path = "crates/ocr" }
+wayrecall-audio = { path = "crates/audio" }
+wayrecall-speech = { path = "crates/speech" }
 wayrecall-core = { path = "crates/core" }
 zeroize = "1"
+# Only to download the speech model, when asked to.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [workspace]
-members = ["crates/core", "crates/ocr", "crates/index"]
+members = ["crates/core", "crates/ocr", "crates/index", "crates/onnx", "crates/audio", "crates/speech"]
 
 # Argon2 is unusably slow without optimisation.
 [profile.dev.package."*"]

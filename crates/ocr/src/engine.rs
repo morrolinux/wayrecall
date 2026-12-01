@@ -1,12 +1,7 @@
 //! The networks, run by ONNX Runtime. Nothing outside this file knows.
 
-use std::sync::Mutex;
-
-use anyhow::{anyhow, ensure, Context, Result};
-use ort::environment::Environment;
-use ort::session::builder::GraphOptimizationLevel;
-use ort::session::Session;
-use ort::value::Tensor;
+use anyhow::{ensure, Context, Result};
+use wayrecall_onnx::{fail, from_memory, ort, Session, Tensor};
 
 use crate::{detect, resize, Picture, Rect};
 
@@ -20,47 +15,11 @@ const DETECT_MAX: usize = 2560;
 const LINE_HEIGHT: usize = 48;
 const LINE_MAX: usize = 6400;
 
-// ort's errors carry the builder back and are not plain errors.
-fn fail(e: impl std::fmt::Display) -> anyhow::Error {
-    anyhow!("ONNX Runtime: {e}")
-}
-
-/// ONNX Runtime allows one per process.
-pub fn environment() -> Result<&'static Environment> {
-    static ONLY: Mutex<Option<&'static Environment>> = Mutex::new(None);
-    let mut only = ONLY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(environment) = *only {
-        return Ok(environment);
-    }
-    let environment = &*Box::leak(Box::new(ort::init().build().map_err(fail)?));
-    *only = Some(environment);
-    Ok(environment)
-}
-
-fn session(environment: &Environment, model: &[u8], threads: usize) -> Result<Session> {
-    Session::builder(environment)
-        .map_err(fail)?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(fail)?
-        .with_intra_threads(threads)
-        .map_err(fail)?
-        // Waiting threads must not burn CPU.
-        .with_intra_op_spinning(false)
-        .map_err(fail)?
-        // Both keep memory from growing with the widest line ever seen.
-        .with_memory_pattern(false)
-        .map_err(fail)?
-        .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
-        .map_err(fail)?
-        .commit_from_memory(model)
-        .map_err(fail)
-}
-
 pub struct Detector(Session);
 
 impl Detector {
-    pub fn new(environment: &Environment, threads: usize) -> Result<Self> {
-        Ok(Self(session(environment, DETECTION, threads)?))
+    pub fn new(threads: usize) -> Result<Self> {
+        Ok(Self(from_memory(DETECTION, threads)?))
     }
 
     pub fn find(&mut self, picture: &Picture) -> Result<Vec<Rect>> {
@@ -102,12 +61,12 @@ pub struct Recognizer {
 }
 
 impl Recognizer {
-    pub fn new(environment: &Environment) -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let mut characters = vec![""];
         characters.extend(CHARACTERS.lines());
         characters.push(" ");
         Ok(Self {
-            session: session(environment, RECOGNITION, 1)?,
+            session: from_memory(RECOGNITION, 1)?,
             characters,
         })
     }

@@ -14,8 +14,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use wayrecall_core::store::{Problem, Reader};
-use wayrecall_core::text;
 use wayrecall_core::Id;
+use wayrecall_core::{speech, text};
 use zeroize::Zeroizing;
 
 pub use query::Hit;
@@ -141,17 +141,23 @@ impl Index {
                 continue;
             }
             let pages = reader.read_pack(&entry).and_then(|records| {
-                records
-                    .iter()
-                    .filter(|r| r.info.media == text::MEDIA)
-                    .map(|r| {
-                        Ok(Page {
-                            source: r.info.source.clone(),
-                            unix_ms: r.info.unix_ms,
-                            lines: text::decode(&r.data)?.into_iter().map(|l| l.text).collect(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()
+                let mut pages = Vec::new();
+                for r in &records {
+                    let (source, unix_ms) = (r.info.source.clone(), r.info.unix_ms);
+                    let content = match r.info.media.as_str() {
+                        text::MEDIA => Content::Screen(
+                            text::decode(&r.data)?.into_iter().map(|l| l.text).collect(),
+                        ),
+                        speech::MEDIA => Content::Speech(speech::decode(&r.data)?),
+                        _ => continue,
+                    };
+                    pages.push(Page {
+                        source,
+                        unix_ms,
+                        content,
+                    });
+                }
+                Ok(pages)
             });
             match pages {
                 Ok(pages) => {
@@ -188,7 +194,10 @@ impl Index {
                     &page.source,
                 )?),
             };
-            screen.add(&tx, page)?;
+            match &page.content {
+                Content::Screen(lines) => screen.add(&tx, page.unix_ms, lines)?,
+                Content::Speech(said) => screen.hear(&tx, said)?,
+            }
             update.pages += 1;
         }
         tx.execute("INSERT INTO packs VALUES (?1, ?2)", params![pack, day])?;
@@ -237,7 +246,14 @@ impl Index {
 struct Page {
     source: String,
     unix_ms: u64,
-    lines: Vec<String>,
+    content: Content,
+}
+
+enum Content {
+    /// Lines that stay until the next page.
+    Screen(Vec<String>),
+    /// Each with its own time.
+    Speech(Vec<speech::Utterance>),
 }
 
 /// What is on a screen while a pack is added.
@@ -274,15 +290,28 @@ impl Screen {
         })
     }
 
-    fn add(&mut self, tx: &Transaction, page: &Page) -> Result<()> {
-        let now = i64::try_from(page.unix_ms)?;
+    /// On an audio track, what is said is not there any more afterwards.
+    fn hear(&self, tx: &Transaction, said: &[speech::Utterance]) -> Result<()> {
+        for u in said {
+            let first = i64::try_from(u.unix_ms)?;
+            let last = first.saturating_add(i64::from(u.ms));
+            tx.prepare_cached(
+                "INSERT INTO spans (line, screen, first, last) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![line_id(tx, &u.text)?, self.id, first, last])?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, tx: &Transaction, unix_ms: u64, lines: &[String]) -> Result<()> {
+        let now = i64::try_from(unix_ms)?;
         // A pack that arrives late does not continue anything.
-        let late = page.unix_ms <= self.last;
-        if !late && page.unix_ms - self.last > GAP_MS {
+        let late = unix_ms <= self.last;
+        if !late && unix_ms - self.last > GAP_MS {
             self.showing.clear();
         }
         let mut showing = HashMap::new();
-        for text in &page.lines {
+        for text in lines {
             let line = line_id(tx, text)?;
             if showing.contains_key(&line) {
                 continue;
@@ -305,7 +334,7 @@ impl Screen {
         }
         if !late {
             self.showing = showing;
-            self.last = page.unix_ms;
+            self.last = unix_ms;
             tx.execute(
                 "UPDATE screens SET last = ?2 WHERE id = ?1",
                 params![self.id, now],

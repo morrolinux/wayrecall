@@ -5,6 +5,7 @@ use tempfile::TempDir;
 use wayrecall_core::account::Account;
 use wayrecall_core::pack::Level;
 use wayrecall_core::record::Info;
+use wayrecall_core::speech::{self, Utterance};
 use wayrecall_core::store::{NewStore, Reader, Recorder, Store};
 use wayrecall_core::text::{self, Line};
 use wayrecall_index::{Hit, Index, Update};
@@ -58,6 +59,25 @@ impl Case {
             source: source.into(),
         };
         let data = text::encode(lines).unwrap();
+        let recorder = self.recorder.as_mut().unwrap();
+        recorder.record(Level::Text, info, &data).unwrap();
+    }
+
+    fn said(&mut self, source: &str, unix_ms: u64, ms: u32, text: &str) {
+        if self.recorder.is_none() {
+            self.recorder = Some(Recorder::open(self.store()).unwrap().0);
+        }
+        let info = Info {
+            unix_ms,
+            media: speech::MEDIA.into(),
+            source: source.into(),
+        };
+        let data = speech::encode(vec![Utterance {
+            unix_ms,
+            ms,
+            text: text.into(),
+        }])
+        .unwrap();
         let recorder = self.recorder.as_mut().unwrap();
         recorder.record(Level::Text, info, &data).unwrap();
     }
@@ -297,4 +317,39 @@ fn damage_or_another_key_only_means_building_it_again() {
     drop(index);
     let other = Index::open(&path, &[9; 32]).unwrap();
     assert!(find(&other, "qualcosa").is_empty());
+}
+
+#[test]
+fn speech_is_found_where_it_was_said() {
+    let mut case = Case::new();
+    case.said(
+        "microphone",
+        T,
+        4000,
+        "Parliamo della fattura, perché è urgente.",
+    );
+    case.said("system audio", T + 2000, 3000, "La fattura arriva domani.");
+    case.page("eDP-1", T + 1000, &["fattura urgente"]);
+    // The same words again, much later: another moment.
+    case.said(
+        "microphone",
+        T + 5 * MIN,
+        4000,
+        "Parliamo della fattura, perché è urgente.",
+    );
+    let (index, update) = case.index();
+    assert_eq!(update.pages, 4);
+
+    let hits = find(&index, "perche fattura");
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|h| h.source == "microphone"));
+    // It does not go on until the next time.
+    assert_eq!(
+        (hits[0].first, hits[0].last),
+        (T + 5 * MIN, T + 5 * MIN + 4000)
+    );
+    assert_eq!((hits[1].first, hits[1].last), (T, T + 4000));
+    // Words on the screen and words heard are not mixed up.
+    assert!(find(&index, "urgente domani").is_empty());
+    assert_eq!(find(&index, "fattura urgente").len(), 3);
 }

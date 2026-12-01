@@ -9,6 +9,7 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
 
 use crate::archive::Location;
+use crate::audio::Source;
 use crate::{APP_ID, EXIT_FINAL};
 
 const UNIT: &str = "wayrecall.service";
@@ -25,6 +26,13 @@ pub enum Action {
         /// Do not read the text on the screen.
         #[arg(long)]
         no_ocr: bool,
+        /// Also record audio: mic, system or both. Other people are recorded
+        /// too.
+        #[arg(long, value_enum, value_delimiter = ',')]
+        audio: Vec<Source>,
+        /// Do not write down what is said.
+        #[arg(long)]
+        no_transcription: bool,
     },
     /// Stop it and remove it. The archive is not touched.
     Remove,
@@ -36,7 +44,7 @@ pub enum Action {
     Status,
 }
 
-fn dir(variable: &str, fallback: &str) -> Result<PathBuf> {
+pub fn dir(variable: &str, fallback: &str) -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
@@ -72,7 +80,7 @@ fn quote(path: &Path) -> Result<String> {
     Ok(out)
 }
 
-fn unit(exe: &Path, archive: &Path, interval: f64, no_ocr: bool) -> Result<String> {
+fn unit(exe: &Path, archive: &Path, interval: f64, options: &str) -> Result<String> {
     Ok(format!(
         "[Unit]\n\
          Description=Wayrecall screen recorder\n\
@@ -103,7 +111,7 @@ fn unit(exe: &Path, archive: &Path, interval: f64, no_ocr: bool) -> Result<Strin
          WantedBy=graphical-session.target\n",
         quote(exe)?,
         quote(archive)?,
-        if no_ocr { " --no-ocr" } else { "" },
+        options,
     ))
 }
 
@@ -124,7 +132,25 @@ fn write(path: &Path, text: &str) -> Result<()> {
 
 pub fn run(action: &Action, location: &Location) -> Result<()> {
     match action {
-        Action::Install { interval, no_ocr } => install(location, *interval, *no_ocr),
+        Action::Install {
+            interval,
+            no_ocr,
+            audio,
+            no_transcription,
+        } => {
+            let mut options = String::new();
+            if *no_ocr {
+                options += " --no-ocr";
+            }
+            if !audio.is_empty() {
+                let names: Vec<_> = audio.iter().map(|s| s.option()).collect();
+                options += &format!(" --audio {}", names.join(","));
+            }
+            if *no_transcription {
+                options += " --no-transcription";
+            }
+            install(location, *interval, &options)
+        }
         Action::Remove => {
             ensure!(unit_path()?.exists(), "the service is not installed");
             systemctl(&["disable", "--now", UNIT])?;
@@ -153,7 +179,7 @@ pub fn run(action: &Action, location: &Location) -> Result<()> {
     }
 }
 
-fn install(location: &Location, interval: f64, no_ocr: bool) -> Result<()> {
+fn install(location: &Location, interval: f64, options: &str) -> Result<()> {
     ensure!(
         interval.is_finite() && interval > 0.0,
         "the interval must be positive"
@@ -169,7 +195,7 @@ fn install(location: &Location, interval: f64, no_ocr: bool) -> Result<()> {
     }
     write(
         &unit_path()?,
-        &unit(&exe, &location.path()?, interval, no_ocr)?,
+        &unit(&exe, &location.path()?, interval, options)?,
     )?;
     write(
         &desktop_path()?,
@@ -191,12 +217,25 @@ fn install(location: &Location, interval: f64, no_ocr: bool) -> Result<()> {
 }
 
 /// Nobody reads the journal: when the service ends on an error, say so on the
-/// desktop. Failing to is not an error.
+/// desktop.
 pub fn notify_failure(error: &anyhow::Error) {
+    notify(&format!("Recording stopped: {error}"));
+}
+
+/// What the PC plays can be recorded without any sign of it on the desktop.
+pub fn notify_audio(sources: &[Source]) {
+    let names: Vec<_> = sources.iter().map(|s| s.name()).collect();
+    notify(&format!(
+        "Audio is being recorded: {}. \u{201c}wayrecall audio off\u{201d} stops it.",
+        names.join(" and ")
+    ));
+}
+
+/// Only for the service. Failing to is not an error.
+fn notify(body: &str) {
     if std::env::var_os(MARK).is_none() {
         return;
     }
-    let body = format!("Recording stopped: {error}");
     let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -218,7 +257,7 @@ pub fn notify_failure(error: &anyhow::Error) {
                     0u32,
                     "media-record-symbolic",
                     "Wayrecall",
-                    body.as_str(),
+                    body,
                     Vec::<&str>::new(),
                     hints,
                     -1i32,
@@ -240,19 +279,13 @@ mod tests {
             Path::new("/a b/50%/$x/\"q\"/w"),
             Path::new("/data"),
             5.0,
-            false,
+            "",
         )
         .unwrap();
         assert!(text.contains(
             "ExecStart=\"/a b/50%%/$$x/\\\"q\\\"/w\" --archive \"/data\" run --interval 5\n"
         ));
         assert!(text.contains("RestartPreventExitStatus=3\n"));
-        assert!(unit(
-            Path::new("/a\nExecStart=/evil"),
-            Path::new("/d"),
-            5.0,
-            false
-        )
-        .is_err());
+        assert!(unit(Path::new("/a\nExecStart=/evil"), Path::new("/d"), 5.0, "").is_err());
     }
 }
