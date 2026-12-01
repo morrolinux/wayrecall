@@ -129,7 +129,17 @@ fn sync_dir(path: &Path) -> Result<()> {
 }
 
 impl Writer {
+    /// Creates the pack in a directory, named after its id.
+    pub fn create_in(dir: &Path, epoch: &Epoch, level: Level, unix_ms: u64) -> Result<Self> {
+        let id = Id::random()?;
+        Self::start(&dir.join(format!("{id}.pack")), id, epoch, level, unix_ms)
+    }
+
     pub fn create(path: &Path, epoch: &Epoch, level: Level, unix_ms: u64) -> Result<Self> {
+        Self::start(path, Id::random()?, epoch, level, unix_ms)
+    }
+
+    fn start(path: &Path, id: Id, epoch: &Epoch, level: Level, unix_ms: u64) -> Result<Self> {
         ensure!(
             time::month(unix_ms) == epoch.month,
             "the epoch is for {}",
@@ -140,7 +150,7 @@ impl Writer {
             account: epoch.account,
             device: epoch.device,
             epoch: epoch.id,
-            pack: Id::random()?,
+            pack: id,
             level,
             day: time::day(unix_ms),
         };

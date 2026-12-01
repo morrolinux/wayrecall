@@ -1,0 +1,273 @@
+//! The local archive folder.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use tempfile::TempDir;
+use wayrecall_core::account::Account;
+use wayrecall_core::pack::Level;
+use wayrecall_core::record::Info;
+use wayrecall_core::store::{NewStore, Reader, Recorder, Store};
+
+/// 2026-12-01 10:00:00 UTC
+const T: u64 = 1_796_119_200_000;
+
+struct Case {
+    _dir: TempDir,
+    base: PathBuf,
+    account: Account,
+}
+
+impl Case {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("wayrecall");
+        let new = NewStore::create(&base).unwrap();
+        assert!(!base.exists());
+        assert!(new.passphrase_works(&new.credentials.passphrase));
+        assert!(!new.passphrase_works("abacus"));
+        let passphrase = new.credentials.passphrase.clone();
+        let store = new.commit().unwrap();
+        let account = store.sealed_account().unwrap().unlock(&passphrase).unwrap();
+        Self {
+            _dir: dir,
+            base,
+            account,
+        }
+    }
+
+    fn store(&self) -> Store {
+        Store::open(&self.base).unwrap()
+    }
+
+    fn recorder(&self) -> Recorder {
+        Recorder::open(self.store()).unwrap().0
+    }
+
+    fn texts(&self) -> Vec<String> {
+        let store = self.store();
+        let reader = Reader::unlock(&store, &self.account).unwrap();
+        let (found, problems) = reader.find(0, u64::MAX / 2);
+        assert!(problems.is_empty(), "{}", problems[0].what);
+        found
+            .iter()
+            .map(|f| String::from_utf8(reader.read(f).unwrap().data.to_vec()).unwrap())
+            .collect()
+    }
+
+    fn packs(&self) -> Vec<PathBuf> {
+        list(&self.base.join("packs"))
+    }
+}
+
+fn list(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect()
+}
+
+fn add(r: &mut Recorder, unix_ms: u64, text: &str) {
+    let info = Info {
+        unix_ms,
+        media: "text/plain".into(),
+        source: "eDP-1".into(),
+    };
+    r.record(Level::Text, info, text.as_bytes()).unwrap();
+}
+
+#[test]
+fn records_come_back() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    add(&mut r, T, "a");
+    add(&mut r, T + 1000, "b");
+    // Another slot, then another month.
+    add(&mut r, T + 600_000, "c");
+    add(&mut r, T + 40 * 86_400_000, "d");
+    r.finish().unwrap();
+    assert_eq!(case.texts(), ["a", "b", "c", "d"]);
+    assert_eq!(case.packs().len(), 3);
+    assert_eq!(list(&case.base.join("device/epochs")).len(), 2);
+
+    // A second run uses the same monthly key.
+    let mut r = case.recorder();
+    add(&mut r, T + 2000, "e");
+    r.finish().unwrap();
+    assert_eq!(case.texts(), ["a", "b", "e", "c", "d"]);
+    assert_eq!(list(&case.base.join("device/epochs")).len(), 2);
+
+    let store = case.store();
+    assert!(store.verify().unwrap().is_empty());
+    let reader = Reader::unlock(&store, &case.account).unwrap();
+    assert_eq!(reader.verify().0, 5);
+    let (found, _) = reader.find(T + 1000, T + 2000);
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn a_pack_closes_when_its_time_is_over() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    add(&mut r, T, "a");
+    r.tick(T + 599_999).unwrap();
+    assert!(case.packs().is_empty());
+    r.tick(T + 600_000).unwrap();
+    assert_eq!(case.packs().len(), 1);
+    // Readable while the recorder is still running.
+    assert_eq!(case.texts(), ["a"]);
+}
+
+#[test]
+fn a_crash_is_repaired_at_the_next_start() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    add(&mut r, T, "a");
+    add(&mut r, T + 600_000, "b");
+    drop(r); // no finish: "b" stays open
+    assert_eq!(list(&case.base.join("open")).len(), 1);
+    let (r, notes) = Recorder::open(case.store()).unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    r.finish().unwrap();
+    assert!(list(&case.base.join("open")).is_empty());
+    assert_eq!(case.texts(), ["a", "b"]);
+
+    // Closed pack, but not in the manifest yet.
+    let log = list(&case.base.join("manifests")).remove(0);
+    let text = fs::read_to_string(&log).unwrap();
+    let first = text.lines().next().unwrap();
+    fs::write(&log, format!("{first}\n")).unwrap();
+    assert_eq!(case.texts(), ["a"]);
+    case.recorder().finish().unwrap();
+    assert_eq!(case.texts(), ["a", "b"]);
+}
+
+#[test]
+fn an_empty_open_file_is_dropped_and_rubbish_is_reported() {
+    let case = Case::new();
+    let id = "00".repeat(16);
+    fs::write(case.base.join(format!("open/{id}.pack")), b"WR").unwrap();
+    fs::write(case.base.join(format!("packs/{id}.pack")), b"rubbish").unwrap();
+    let (r, notes) = Recorder::open(case.store()).unwrap();
+    assert!(list(&case.base.join("open")).is_empty());
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    // It is not a reason to stop recording.
+    let mut r = r;
+    add(&mut r, T, "a");
+    r.finish().unwrap();
+    assert_eq!(case.texts(), ["a"]);
+}
+
+#[test]
+fn one_writer_at_a_time() {
+    let case = Case::new();
+    let r = case.recorder();
+    assert!(Recorder::open(case.store()).is_err());
+    drop(r);
+    assert!(Recorder::open(case.store()).is_ok());
+}
+
+#[test]
+fn either_copy_of_the_monthly_key_is_enough() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    add(&mut r, T, "a");
+    r.finish().unwrap();
+    for (broken, other) in [("epochs", "epochs-copy"), ("epochs-copy", "epochs")] {
+        let file = list(&case.base.join("device").join(broken)).remove(0);
+        let saved = fs::read(&file).unwrap();
+        fs::write(&file, b"damaged").unwrap();
+        assert_eq!(case.texts(), ["a"], "with {broken} damaged");
+        fs::write(&file, saved).unwrap();
+        assert_eq!(list(&case.base.join("device").join(other)).len(), 1);
+    }
+}
+
+#[test]
+fn damage_is_reported_and_the_rest_stays_readable() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    for (i, text) in ["a", "b", "c"].iter().enumerate() {
+        add(&mut r, T + i as u64 * 600_000, text);
+    }
+    r.finish().unwrap();
+    let packs = case.packs();
+    fs::remove_file(&packs[0]).unwrap();
+    let mut bytes = fs::read(&packs[1]).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&packs[1], bytes).unwrap();
+    let store = case.store();
+    assert_eq!(store.verify().unwrap().len(), 2);
+    let reader = Reader::unlock(&store, &case.account).unwrap();
+    let (found, problems) = reader.find(0, u64::MAX / 2);
+    assert_eq!((found.len(), problems.len()), (1, 2));
+    let (good, problems) = reader.verify();
+    assert_eq!((good, problems.len()), (1, 2));
+}
+
+#[test]
+fn everything_is_private_and_unreadable_without_the_account() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    add(&mut r, T, "SECRET CONTENT");
+    r.finish().unwrap();
+    let mut seen = 0;
+    let mut dirs = vec![case.base.clone()];
+    while let Some(dir) = dirs.pop() {
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "{dir:?}"
+        );
+        for path in list(&dir) {
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            seen += 1;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{path:?}"
+            );
+            let bytes = fs::read(&path).unwrap();
+            let has = |n: &[u8]| bytes.windows(n.len()).any(|w| w == n);
+            assert!(
+                !has(b"AGE-SECRET-KEY-") && !has(b"SECRET CONTENT"),
+                "{path:?}"
+            );
+        }
+    }
+    assert!(seen >= 8, "{seen}");
+    let (other, _, _) = Account::create().unwrap();
+    assert!(Reader::unlock(&case.store(), &other).is_err());
+}
+
+#[test]
+fn an_abandoned_creation_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("wayrecall");
+    drop(NewStore::create(&base).unwrap());
+    assert!(list(dir.path()).is_empty());
+    assert!(Store::open(&base).is_err());
+    NewStore::create(&base).unwrap().commit().unwrap();
+    assert_eq!(list(dir.path()).len(), 1);
+    assert!(NewStore::create(&base).is_err());
+}
+
+#[test]
+fn changing_the_passphrase_takes_effect_on_commit() {
+    let case = Case::new();
+    let store = case.store();
+    let new = store.change_passphrase(&case.account).unwrap();
+    let passphrase = new.passphrase.clone();
+    assert!(new.works(&passphrase));
+    drop(new);
+    assert!(store.sealed_account().unwrap().unlock(&passphrase).is_err());
+    let new = store.change_passphrase(&case.account).unwrap();
+    let passphrase = new.passphrase.clone();
+    new.commit().unwrap();
+    assert!(store.sealed_account().unwrap().unlock(&passphrase).is_ok());
+}

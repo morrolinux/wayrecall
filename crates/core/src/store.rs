@@ -1,0 +1,633 @@
+//! The local archive folder. See DESIGN.md, section 5.4.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+use crate::account::{Account, Credentials, SealedAccount};
+use crate::device::{Certificate, Device, DevicePublic, DeviceReader, SealedReadKey};
+use crate::epoch::{Epoch, EpochReader};
+use crate::manifest::{self, Entry, Log};
+use crate::pack::{self, Item, Level, Part, Writer};
+use crate::record::{Info, Record};
+use crate::signed::Signed;
+use crate::{time, Id};
+
+const DIRS: [&str; 8] = [
+    "account",
+    "account/certificates",
+    "device",
+    "device/epochs",
+    "device/epochs-copy",
+    "manifests",
+    "open",
+    "packs",
+];
+
+pub struct Store {
+    base: PathBuf,
+}
+
+fn make_dir(path: &Path) -> Result<()> {
+    DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("creating {}", path.display()))
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    Ok(File::open(path)?.sync_all()?)
+}
+
+/// Whole or not at all, and durable on return.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", Id::random()?));
+    let written = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        sync_dir(path.parent().context("no parent directory")?)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("writing {}", path.display()))
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_private(path, &serde_json::to_vec_pretty(value)?)
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))
+}
+
+fn names(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for file in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = file?.path();
+        if path.extension().is_some_and(|e| e == extension) {
+            found.push(path);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// A new archive, invisible until `commit`: the credentials must reach the
+/// user first.
+pub struct NewStore {
+    staging: PathBuf,
+    base: PathBuf,
+    pub credentials: Credentials,
+}
+
+impl NewStore {
+    pub fn create(base: &Path) -> Result<Self> {
+        ensure!(!base.exists(), "{} already exists", base.display());
+        let parent = base.parent().context("no parent directory")?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        let staging = base.with_extension(format!("new-{}", Id::random()?));
+        make_dir(&staging)?;
+        let filled = Self::fill(&staging);
+        match filled {
+            Ok(credentials) => Ok(Self {
+                staging,
+                base: base.to_owned(),
+                credentials,
+            }),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging);
+                Err(e)
+            }
+        }
+    }
+
+    fn fill(dir: &Path) -> Result<Credentials> {
+        for name in DIRS {
+            make_dir(&dir.join(name))?;
+        }
+        let (account, sealed, credentials) = Account::create()?;
+        let (device, read_key) = Device::create(&account.public())?;
+        let certificate = account.certify(device.public())?;
+        let store = Store {
+            base: dir.to_owned(),
+        };
+        write_json(&store.path("account/account.json"), &sealed)?;
+        write_json(&store.certificate_path(&device.public().id), &certificate)?;
+        write_json(&store.path("device/read-key.json"), &read_key)?;
+        write_private(
+            &store.path("device/device.json"),
+            device.to_file()?.as_bytes(),
+        )?;
+        Ok(credentials)
+    }
+
+    /// Whether the user's copy of the passphrase works.
+    pub fn passphrase_works(&self, typed: &str) -> bool {
+        let store = Store {
+            base: self.staging.clone(),
+        };
+        store
+            .sealed_account()
+            .is_ok_and(|s| s.unlock(typed).is_ok())
+    }
+
+    pub fn commit(self) -> Result<Store> {
+        ensure!(
+            !self.base.exists(),
+            "{} already exists",
+            self.base.display()
+        );
+        for name in DIRS {
+            sync_dir(&self.staging.join(name))?;
+        }
+        sync_dir(&self.staging)?;
+        fs::rename(&self.staging, &self.base)?;
+        sync_dir(self.base.parent().context("no parent directory")?)?;
+        Store::open(&self.base)
+    }
+}
+
+impl Drop for NewStore {
+    fn drop(&mut self) {
+        // After a commit there is nothing left under this name.
+        let _ = fs::remove_dir_all(&self.staging);
+    }
+}
+
+impl Store {
+    pub fn open(base: &Path) -> Result<Self> {
+        let store = Self {
+            base: base.to_owned(),
+        };
+        ensure!(
+            store.path("account/account.json").exists(),
+            "there is no archive in {}",
+            base.display()
+        );
+        Ok(store)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.base.join(name)
+    }
+
+    fn certificate_path(&self, device: &Id) -> PathBuf {
+        self.path(&format!("account/certificates/{device}.json"))
+    }
+
+    fn pack_path(&self, pack: &Id) -> PathBuf {
+        self.path(&format!("packs/{pack}.pack"))
+    }
+
+    fn log_path(&self, device: &Id) -> PathBuf {
+        self.path(&format!("manifests/{device}.log"))
+    }
+
+    pub fn sealed_account(&self) -> Result<SealedAccount> {
+        read_json(&self.path("account/account.json"))
+    }
+
+    pub fn change_passphrase(&self, account: &Account) -> Result<NewPassphrase<'_>> {
+        let mut sealed = self.sealed_account()?;
+        let passphrase = account.change_passphrase(&mut sealed)?;
+        Ok(NewPassphrase {
+            store: self,
+            sealed,
+            passphrase,
+        })
+    }
+
+    /// Certified devices of this account.
+    ///
+    /// The account's public keys are read from a file that only unlocking
+    /// proves right, so without a key this detects damage, not an attacker
+    /// able to rewrite the whole folder.
+    pub fn devices(&self) -> Result<Vec<DevicePublic>> {
+        let account = self.sealed_account()?.public;
+        names(&self.path("account/certificates"), "json")?
+            .iter()
+            .map(|path| {
+                Certificate::open(&read_json(path)?, &account)
+                    .with_context(|| format!("certificate {}", path.display()))
+            })
+            .collect()
+    }
+
+    pub fn entries(&self, device: &DevicePublic) -> Result<Vec<Entry>> {
+        manifest::load(&self.log_path(&device.id), device)
+    }
+
+    /// Checks every pack listed in the manifests, without any key.
+    pub fn verify(&self) -> Result<Vec<Problem>> {
+        let mut problems = Vec::new();
+        for device in self.devices()? {
+            for entry in self.entries(&device)? {
+                let path = self.pack_path(&entry.pack);
+                let what = match pack::describe(&path) {
+                    Ok(closed) if entry.matches(&closed) => continue,
+                    Ok(_) => "differs from the manifest".into(),
+                    Err(_) if !path.exists() => "missing".into(),
+                    Err(e) => format!("{e:#}"),
+                };
+                problems.push(Problem { entry, what });
+            }
+        }
+        Ok(problems)
+    }
+
+    fn epochs(&self, device: &DevicePublic) -> Result<BTreeMap<Id, Signed>> {
+        let mut epochs = BTreeMap::new();
+        for dir in ["device/epochs", "device/epochs-copy"] {
+            for path in names(&self.path(dir), "json")? {
+                // Either copy will do.
+                let Ok(signed) = read_json::<Signed>(&path) else {
+                    continue;
+                };
+                if let Ok(epoch) = Epoch::open(&signed, device) {
+                    epochs.entry(epoch.id).or_insert(signed);
+                }
+            }
+        }
+        Ok(epochs)
+    }
+}
+
+pub struct Problem {
+    pub entry: Entry,
+    pub what: String,
+}
+
+/// Takes effect on `commit`, once the user has the new passphrase.
+pub struct NewPassphrase<'a> {
+    store: &'a Store,
+    sealed: SealedAccount,
+    pub passphrase: zeroize::Zeroizing<String>,
+}
+
+impl NewPassphrase<'_> {
+    pub fn works(&self, typed: &str) -> bool {
+        self.sealed.unlock(typed).is_ok()
+    }
+
+    pub fn commit(self) -> Result<()> {
+        write_json(&self.store.path("account/account.json"), &self.sealed)
+    }
+}
+
+/// Writes the archive. Holds no key that can read it.
+pub struct Recorder {
+    store: Store,
+    device: Device,
+    log: Log,
+    open: HashMap<Level, Writer>,
+    epoch: Option<Epoch>,
+    // Released when dropped.
+    _lock: File,
+}
+
+impl Recorder {
+    /// Takes the archive for writing and repairs what a crash left behind.
+    /// Returns what was repaired, for the user to know.
+    pub fn open(store: Store) -> Result<(Self, Vec<String>)> {
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(store.path("lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("another wayrecall is already writing this archive")
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let text = zeroize::Zeroizing::new(fs::read_to_string(store.path("device/device.json"))?);
+        let device = Device::from_file(&text)?;
+        let account = store.sealed_account()?.public;
+        let certified = Certificate::open(
+            &read_json(&store.certificate_path(&device.public().id))?,
+            &account,
+        )?;
+        ensure!(
+            certified == *device.public(),
+            "this device is not certified"
+        );
+        let log = Log::open(&store.log_path(&device.public().id), device.public())?;
+        let mut recorder = Self {
+            store,
+            device,
+            log,
+            open: HashMap::new(),
+            epoch: None,
+            _lock: lock,
+        };
+        let notes = recorder.repair()?;
+        Ok((recorder, notes))
+    }
+
+    fn repair(&mut self) -> Result<Vec<String>> {
+        let mut notes = Vec::new();
+        for path in names(&self.store.path("open"), "pack")? {
+            let to = self
+                .store
+                .path("packs")
+                .join(path.file_name().context("file name")?);
+            match pack::recover(&path, &to) {
+                Ok(Some(_)) => notes.push(format!("recovered {}", path.display())),
+                // Not even its head was written, so it holds nothing.
+                Ok(None) => fs::remove_file(&path)?,
+                Err(e) => notes.push(format!("cannot recover {}: {e:#}", path.display())),
+            }
+        }
+        for path in names(&self.store.path("packs"), "pack")? {
+            let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if id.parse().is_ok_and(|id: Id| self.log.contains(&id)) {
+                continue;
+            }
+            // Closed, but the crash came before the manifest was written.
+            let listed = pack::describe(&path).and_then(|closed| {
+                ensure!(closed.head.pack.to_string() == id, "misnamed pack");
+                self.log.append(&self.device, &closed)
+            });
+            if let Err(e) = listed {
+                notes.push(format!("cannot list {}: {e:#}", path.display()));
+            }
+        }
+        Ok(notes)
+    }
+
+    /// The key for a month; a new one is stored, twice, before it is used.
+    fn epoch_for(&mut self, month: &str) -> Result<Epoch> {
+        if let Some(epoch) = self.epoch.as_ref().filter(|e| e.month == month) {
+            return Ok(epoch.clone());
+        }
+        let public = self.device.public().clone();
+        for signed in self.store.epochs(&public)?.values() {
+            let epoch = Epoch::open(signed, &public)?;
+            if epoch.month == month {
+                self.epoch = Some(epoch.clone());
+                return Ok(epoch);
+            }
+        }
+        let signed = Epoch::create(&self.device, month)?;
+        let epoch = Epoch::open(&signed, &public)?;
+        for dir in ["device/epochs", "device/epochs-copy"] {
+            let path = self.store.path(&format!("{dir}/{month}-{}.json", epoch.id));
+            write_json(&path, &signed)?;
+            ensure!(
+                read_json::<Signed>(&path)? == signed,
+                "the key was not stored"
+            );
+        }
+        self.epoch = Some(epoch.clone());
+        Ok(epoch)
+    }
+
+    pub fn record(&mut self, level: Level, info: Info, data: &[u8]) -> Result<()> {
+        let now = info.unix_ms;
+        if self.open.get(&level).is_some_and(|w| !w.accepts(now)) {
+            self.close(level)?;
+        }
+        if !self.open.contains_key(&level) {
+            let epoch = self.epoch_for(&time::month(now))?;
+            let dir = self.store.path("open");
+            self.open
+                .insert(level, Writer::create_in(&dir, &epoch, level, now)?);
+        }
+        let writer = self.open.get_mut(&level).context("no open pack")?;
+        writer.append(info, data)
+    }
+
+    /// Closes the packs whose time slot is over, even with nothing to add.
+    pub fn tick(&mut self, unix_ms: u64) -> Result<()> {
+        let over: Vec<Level> = self
+            .open
+            .iter()
+            .filter(|(_, w)| !w.accepts(unix_ms))
+            .map(|(level, _)| *level)
+            .collect();
+        over.into_iter().try_for_each(|level| self.close(level))
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        let levels: Vec<Level> = self.open.keys().copied().collect();
+        levels.into_iter().try_for_each(|level| self.close(level))
+    }
+
+    fn close(&mut self, level: Level) -> Result<()> {
+        let Some(writer) = self.open.remove(&level) else {
+            return Ok(());
+        };
+        let to = self.store.pack_path(&writer.head().pack);
+        // On failure the file stays where it is, for the next start to repair.
+        let closed = writer.close(&to)?;
+        self.log.append(&self.device, &closed)
+    }
+}
+
+/// Reads the archive.
+pub struct Reader<'a> {
+    store: &'a Store,
+    devices: Vec<DeviceArchive>,
+}
+
+struct DeviceArchive {
+    entries: Vec<Entry>,
+    epochs: HashMap<Id, EpochReader>,
+}
+
+/// One record, located but not read yet.
+pub struct Found {
+    pub entry: Entry,
+    pub info: Info,
+    place: Place,
+}
+
+enum Place {
+    Indexed {
+        seq: usize,
+        items: std::rc::Rc<Vec<Item>>,
+    },
+    /// A pack recovered after a crash: the record's number.
+    Whole(usize),
+}
+
+impl Found {
+    /// Encrypted size, when known without reading the record.
+    pub fn size(&self) -> Option<u64> {
+        match &self.place {
+            Place::Indexed { seq, items } => Some(items[*seq].part.len),
+            Place::Whole(_) => None,
+        }
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// `account` must come from this store's sealed account, which proves
+    /// that the public keys beside it are the right ones.
+    pub fn unlock(store: &'a Store, account: &Account) -> Result<Self> {
+        ensure!(
+            store.sealed_account()?.public == account.public(),
+            "another account"
+        );
+        let mut devices = Vec::new();
+        for device in store.devices()? {
+            let entries = store.entries(&device)?;
+            let sealed: SealedReadKey = read_json(&store.path("device/read-key.json"))?;
+            let reader = DeviceReader::unlock(&sealed, &device, account)?;
+            let epochs = store
+                .epochs(&device)?
+                .iter()
+                .map(|(id, signed)| Ok((*id, EpochReader::unlock(signed, &reader)?)))
+                .collect::<Result<_>>()?;
+            devices.push(DeviceArchive { entries, epochs });
+        }
+        Ok(Self { store, devices })
+    }
+
+    /// Records taken in `from..to`, oldest first, and the packs that could
+    /// not be read.
+    pub fn find(&self, from: u64, to: u64) -> (Vec<Found>, Vec<Problem>) {
+        let (mut found, mut problems) = (Vec::new(), Vec::new());
+        let (first_day, last_day) = (time::day(from), time::day(to));
+        for device in &self.devices {
+            for entry in &device.entries {
+                if entry.day < first_day || entry.day > last_day {
+                    continue;
+                }
+                match self.locate(device, entry) {
+                    Ok(records) => found.extend(
+                        records
+                            .into_iter()
+                            .filter(|f| (from..to).contains(&f.info.unix_ms)),
+                    ),
+                    Err(e) => problems.push(Problem {
+                        entry: entry.clone(),
+                        what: format!("{e:#}"),
+                    }),
+                }
+            }
+        }
+        found.sort_by(|a, b| {
+            (a.info.unix_ms, &a.info.source).cmp(&(b.info.unix_ms, &b.info.source))
+        });
+        (found, problems)
+    }
+
+    fn epoch<'d>(&self, device: &'d DeviceArchive, entry: &Entry) -> Result<&'d EpochReader> {
+        device
+            .epochs
+            .get(&entry.epoch)
+            .context("the key of this month is missing")
+    }
+
+    fn locate(&self, device: &DeviceArchive, entry: &Entry) -> Result<Vec<Found>> {
+        let epoch = self.epoch(device, entry)?;
+        let found = |info: &Info, place| Found {
+            entry: entry.clone(),
+            info: info.clone(),
+            place,
+        };
+        if let Some(part) = entry.index {
+            let bytes = self.part(entry, &part)?;
+            let items = std::rc::Rc::new(pack::read_index(&bytes, entry, epoch)?);
+            return Ok((0..items.len())
+                .map(|seq| {
+                    let items = items.clone();
+                    found(&items[seq].info.clone(), Place::Indexed { seq, items })
+                })
+                .collect());
+        }
+        let records = self.whole(entry, epoch)?;
+        Ok(records
+            .iter()
+            .enumerate()
+            .map(|(i, r)| found(&r.info, Place::Whole(i)))
+            .collect())
+    }
+
+    fn whole(&self, entry: &Entry, epoch: &EpochReader) -> Result<Vec<Record>> {
+        let bytes = fs::read(self.store.pack_path(&entry.pack)).map_err(missing)?;
+        pack::read(&bytes, entry, epoch)
+    }
+
+    fn part(&self, entry: &Entry, part: &Part) -> Result<Vec<u8>> {
+        let mut file = File::open(self.store.pack_path(&entry.pack)).map_err(missing)?;
+        let size = file.metadata()?.len();
+        ensure!(
+            part.at.checked_add(part.len).is_some_and(|end| end <= size),
+            "truncated pack"
+        );
+        file.seek(SeekFrom::Start(part.at))?;
+        let mut bytes = vec![0; usize::try_from(part.len)?];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn read(&self, found: &Found) -> Result<Record> {
+        let entry = &found.entry;
+        let device = self
+            .devices
+            .iter()
+            .find(|d| d.entries.contains(entry))
+            .context("record of another archive")?;
+        let epoch = self.epoch(device, entry)?;
+        match &found.place {
+            Place::Indexed { seq, items } => {
+                let bytes = self.part(entry, &items[*seq].part)?;
+                pack::read_one(&bytes, *seq, items, entry, epoch)
+            }
+            Place::Whole(i) => self
+                .whole(entry, epoch)?
+                .into_iter()
+                .nth(*i)
+                .context("no such record"),
+        }
+    }
+
+    /// Reads and checks everything, with the keys.
+    pub fn verify(&self) -> (usize, Vec<Problem>) {
+        let (mut good, mut problems) = (0, Vec::new());
+        for device in &self.devices {
+            for entry in &device.entries {
+                let read = self
+                    .epoch(device, entry)
+                    .and_then(|epoch| self.whole(entry, epoch));
+                match read {
+                    Ok(records) => good += records.len(),
+                    Err(e) => problems.push(Problem {
+                        entry: entry.clone(),
+                        what: format!("{e:#}"),
+                    }),
+                }
+            }
+        }
+        (good, problems)
+    }
+}
+
+fn missing(e: std::io::Error) -> anyhow::Error {
+    if e.kind() == ErrorKind::NotFound {
+        anyhow::anyhow!("missing")
+    } else {
+        e.into()
+    }
+}

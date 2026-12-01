@@ -1,8 +1,8 @@
 # wayrecall
 
-Private, local screen and audio memory for any Wayland desktop. **Current state: screen capture prototype only.** No audio, OCR, search, deduplication, retention or encryption yet.
+Private, local screen and audio memory for any Wayland desktop. **Current state: screen capture into an encrypted local archive, read back from the command line.** No audio, OCR, search, deduplication or retention yet: the archive only grows (about 1.8 GiB per 8 hours on one 1080p screen).
 
-> Images written with `--out` are plain JPEG files (mode 0600), **not encrypted**.
+The encryption has had no external review. Design and threat model: `DESIGN.md`. Pictures are encrypted as they are taken, with a public key: recording never needs the passphrase and cannot read what it wrote. Losing both the passphrase and the recovery key makes the archive unreadable.
 
 ## Capture backends
 
@@ -17,11 +17,18 @@ Private, local screen and audio memory for any Wayland desktop. **Current state:
 ## Use
 
 ```
-wayrecall probe
-wayrecall shot                                  # dry run, writes nothing
-wayrecall run --interval 5 --out DIR
-wayrecall run --backend portal --output DP-1 --out DIR
+wayrecall init                          # once, in a terminal: shows passphrase and recovery key
+wayrecall run                           # every 5 seconds, until Ctrl+C
+wayrecall status                        # no passphrase needed
+wayrecall list                          # today; --from / --to for other periods
+wayrecall export --out DIR              # plain files, delete them when done
+wayrecall verify [--deep]               # --deep also decrypts everything
+wayrecall change-passphrase
 ```
+
+Reading commands ask for the passphrase (`--recovery` for the recovery key). What is being recorded can be read once its 10-minute slot is over or recording stops.
+
+For trying the capture: `wayrecall probe`, `wayrecall shot --dry-run`, and `--debug-plain DIR`, which writes plain, **not encrypted** JPEG files.
 
 ## Build and test
 
@@ -32,6 +39,7 @@ podman build -t wayrecall-dev -f dev/Containerfile dev
 dev/run cargo build --release
 dev/run cargo test --workspace
 dev/run dev/test-sway.sh     # headless end-to-end test, needs the release build
+PODMAN_ARGS="--tmpfs /small:size=3m" dev/run dev/test-archive.sh   # the archive, full disk included
 
 podman build -t wayrecall-gnome -f dev/gnome/Containerfile dev/gnome
 IMAGE=wayrecall-gnome dev/run dev/gnome/test.sh   # same, on headless GNOME

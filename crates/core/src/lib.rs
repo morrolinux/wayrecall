@@ -13,6 +13,7 @@ pub mod pack;
 pub mod passphrase;
 pub mod record;
 pub mod signed;
+pub mod store;
 pub mod time;
 
 pub use bytes::{Hash, Id, VerifyKey};

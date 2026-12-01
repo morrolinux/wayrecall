@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# End-to-end test of the encrypted archive on headless Sway. Needs the release
+# build. With a small tmpfs on /small it also tests a full disk:
+#   PODMAN_ARGS="--tmpfs /small:size=3m" dev/run dev/test-archive.sh
+set -u
+here=$(cd "$(dirname "$0")" && pwd); bin=$here/../target/release/wayrecall
+work=$(mktemp -d); export HOME=$work/home XDG_RUNTIME_DIR=$work/rt XDG_DATA_HOME=$work/data
+mkdir -p "$HOME"; mkdir -m 700 "$XDG_RUNTIME_DIR"; fails=0
+check() { if [ "$1" = 0 ]; then echo "ok   $2"; else echo "FAIL $2"; fails=$((fails+1)); fi; }
+python3 -I -c 'import sys
+from PIL import Image
+a=Image.radial_gradient("L").resize((800,600)); b=Image.linear_gradient("L").resize((800,600))
+Image.merge("RGB",(a,b,a.transpose(Image.Transpose.FLIP_LEFT_RIGHT))).save(sys.argv[1])' "$work/a.png"
+echo "output * mode 800x600
+output * bg $work/a.png stretch" >"$work/sway.conf"
+WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c "$work/sway.conf" >"$work/sway.log" 2>&1 & sway=$!
+for _ in $(seq 100); do WAYLAND_DISPLAY=$(ls "$XDG_RUNTIME_DIR" | grep -m1 -E '^wayland-[0-9]+$') && break; sleep .1; done
+export WAYLAND_DISPLAY; sleep 2
+arch=$XDG_DATA_HOME/wayrecall
+run() { "$bin" run --interval 0.3 "$@" >"$work/log" 2>&1; }
+unlock() { printf '%s\n' "$pass" | "$bin" "$@"; }
+total() { unlock list --from 2020-01-01 --to 2099-01-01 2>/dev/null | wc -l; }
+
+"$bin" shot >"$work/log" 2>&1; [ $? = 1 ] && grep -q 'wayrecall init' "$work/log"; check $? "no archive: says to run init"
+"$bin" init </dev/null >"$work/log" 2>&1; [ $? = 1 ] && [ ! -e "$arch" ]; check $? "init without a terminal creates nothing"
+out=$(python3 -I "$here/pty-init.py" - "$bin" init); check $? "init"
+IFS='|' read -r pass recovery echoed <<<"$out"
+[ "$(wc -w <<<"$pass")" = 7 ] && [ "$echoed" = 1 ]; check $? "passphrase shown once, not echoed when typed"
+[ "$(ls "$XDG_DATA_HOME")" = wayrecall ]; check $? "no leftovers of init"
+python3 -I "$here/pty-init.py" - "$bin" init >/dev/null 2>&1; [ $? != 0 ]; check $? "init never replaces an archive"
+
+run --count 4; check $? "run into the archive"
+[ "$(total)" = 4 ]; check $? "four records listed"
+grim "$work/ref.png"; unlock export --out "$work/x" >/dev/null 2>&1; check $? "export today"
+f=$(ls "$work/x"/*.jpg | head -1)
+python3 -I - "$f" "$work/ref.png" <<'P'
+import sys
+from PIL import Image, ImageChops, ImageStat
+a, b = (Image.open(p).convert('RGB') for p in sys.argv[1:])
+d = sum(ImageStat.Stat(ImageChops.difference(a, b)).mean) / 3 if a.size == b.size else 999
+print('diff %.2f' % d); sys.exit(d >= 3)
+P
+check $? "exported picture is the screen"
+[ "$(stat -c %a "$work/x")$(stat -c %a "$f")" = 700600 ]; check $? "exported files are private"
+# JPEGs start with ff d8 ff e0; nothing like that may be in the archive.
+! grep -rqaP '\xff\xd8\xff\xe0..JFIF' "$arch"; check $? "no plain picture in the archive"
+grep -qaP '\xff\xd8\xff\xe0..JFIF' "$f"; check $? "control: the search finds a plain picture"
+
+(pass="abacus abacus abacus abacus abacus abacus abacus"; unlock list) >"$work/log" 2>&1; [ $? = 1 ] && ! grep -q HEADLESS "$work/log"; check $? "wrong passphrase"
+printf '%s\n' "$recovery" | "$bin" list --recovery >"$work/log" 2>&1 && [ "$(grep -c HEADLESS "$work/log")" = 4 ]; check $? "recovery key"
+"$bin" verify >"$work/log" && unlock verify --deep >"$work/log"; check $? "verify"
+
+# Stopped politely: nothing left open. Killed: repaired at the next start.
+for sig in TERM INT HUP; do
+  "$bin" run --interval 0.3 >"$work/log" 2>&1 & p=$!; sleep 1.5; kill -$sig $p; wait $p; rc=$?
+  [ $rc = 0 ] && [ -z "$(ls "$arch/open")" ]; check $? "SIG$sig closes the pack (rc=$rc)"
+done
+before=$(total)
+"$bin" run --interval 0.3 >"$work/log" 2>&1 & p=$!; sleep 1.5
+"$bin" run >"$work/two" 2>&1; [ $? = 1 ] && grep -q already "$work/two"; check $? "a second recorder is refused"
+[ "$(total)" = "$before" ]; check $? "readable while recording"
+sleep 1; kill -KILL $p; wait $p 2>/dev/null; n=$(grep -c '^HEADLESS-1 [0-9]' "$work/log")
+run --count 1; grep -q recovered "$work/log"; check $? "recovery after kill -9 is reported"
+after=$(total); [ $((after - before)) -ge $((n + 1)) ] && [ $((after - before)) -le $((n + 2)) ]; check $? "nothing lost by kill -9 ($before + $n + 1 -> $after)"
+unlock verify --deep >"$work/log" 2>&1; check $? "verify after kill -9"
+
+old=$pass; out=$(python3 -I "$here/pty-init.py" "$old" "$bin" change-passphrase); check $? "change passphrase"
+IFS='|' read -r pass _ _ <<<"$out"
+[ "$(total)" = "$after" ] && [ "$(pass=$old; total)" = 0 ]; check $? "only the new passphrase works"
+
+p=$(ls "$arch"/packs/*.pack | head -1); cp "$p" "$work/saved"
+printf 'x' | dd of="$p" bs=1 seek=500 conv=notrunc 2>/dev/null
+"$bin" verify >"$work/log" 2>&1; [ $? = 1 ] && grep -q differs "$work/log"; check $? "damage is found without the passphrase"
+unlock verify --deep >"$work/log" 2>&1; [ $? = 1 ]; check $? "damage is found with it"
+cp "$work/saved" "$p"
+
+if [ -d /small ]; then
+  cp -r "$arch" /small/w; need=$(df --output=avail -k /small | tail -1)
+  head -c $(((need - 120) * 1024)) /dev/urandom >/small/fill
+  timeout 20 "$bin" --archive /small/w run --interval 0.1 --count 60 >"$work/log" 2>&1; rc=$?
+  grep -q 'No space' "$work/log"; check $? "full disk is reported (rc=$rc)"
+  n=$(grep -c '^HEADLESS-1 [0-9]' "$work/log"); rm /small/fill
+  timeout 20 "$bin" --archive /small/w run --interval 0.1 --count 1 >"$work/log" 2>&1; check $? "works again with space"
+  got=$(unlock --archive /small/w list --from 2020-01-01 --to 2099-01-01 2>/dev/null | wc -l)
+  [ "$got" = $((after + n + 1)) ]; check $? "a full disk loses only what did not fit ($after + $n + 1 = $got)"
+  unlock --archive /small/w verify --deep >"$work/log" 2>&1; check $? "verify after a full disk"
+else echo "skip full disk: no /small"; fi
+
+[ $fails = 0 ] || tail -20 "$work/log"
+echo "failures: $fails"; kill $sway; exit $((fails>0))

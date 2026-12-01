@@ -40,6 +40,13 @@ impl Document for Entry {
 }
 
 impl Entry {
+    pub(crate) fn matches(&self, pack: &Closed) -> bool {
+        self.describes(&pack.head)
+            && self.len == pack.len
+            && self.hash == pack.hash
+            && self.index == pack.index
+    }
+
     pub(crate) fn describes(&self, head: &Head) -> bool {
         self.account == head.account
             && self.device == head.device
@@ -96,6 +103,28 @@ pub fn verify(chain: &[Signed], device: &DevicePublic, known: Option<Tip>) -> Re
     Ok(entries)
 }
 
+/// The chain in a log file and the length of its complete lines.
+fn parse(text: &[u8]) -> Result<(Vec<Signed>, usize)> {
+    let end = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let chain = text[..end]
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_slice)
+        .collect::<Result<Vec<Signed>, _>>()
+        .context("manifest log")?;
+    Ok((chain, end))
+}
+
+/// Reads a log without touching it, possibly while it is being written.
+pub fn load(path: &Path, device: &DevicePublic) -> Result<Vec<Entry>> {
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    verify(&parse(&text)?.0, device, None)
+}
+
 /// The device's own chain, one JSON document per line.
 pub struct Log {
     file: File,
@@ -118,13 +147,7 @@ impl Log {
             .open(path)?;
         let mut text = Vec::new();
         file.read_to_end(&mut text)?;
-        let end = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        let chain = text[..end]
-            .split(|b| *b == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(serde_json::from_slice)
-            .collect::<Result<Vec<Signed>, _>>()
-            .context("manifest log")?;
+        let (chain, end) = parse(&text)?;
         let entries = verify(&chain, device, None)?;
         if end < text.len() {
             file.set_len(end as u64)?;

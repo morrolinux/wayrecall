@@ -66,19 +66,19 @@ print('diff %.2f'%d); sys.exit(0 if d<4 else 1)
 P
 }
 same() { local s r; for s in Meta-0 Meta-1; do r=$(compare "$1" "$s"); check $? "$2 $s ($r)"; done; }
-start() { out=$work/$1; timeout 90 "$bin" run --interval 1 --count "$2" --quality 95 --out "$out" >"$work/log" 2>&1 & pid=$!; sleep 4; }
+start() { out=$work/$1; timeout 90 "$bin" run --interval 1 --count "$2" --quality 95 --debug-plain "$out" >"$work/log" 2>&1 & pid=$!; sleep 4; }
 finish() { wait $pid; rc=$?; }
 
 "$bin" probe
 paint '#1060c0'
-timeout 60 "$bin" shot --quality 95 --out "$work/first" >"$work/log" 2>&1 & pid=$!
+timeout 60 "$bin" shot --quality 95 --debug-plain "$work/first" >"$work/log" 2>&1 & pid=$!
 python3 -I "$here/consent.py"; finish; check $rc "consent given, two screens"
 [ $rc = 0 ] || cat "$work/log"
 grep -q 'backend: portal' "$work/log"; check $? "auto picks the portal"
 same "$work/first" "first capture"
 [ "$(stat -c %a "$HOME/.local/state/wayrecall/portal-token")" = 600 ]; check $? "private token"
 
-timeout 20 "$bin" shot --quality 95 --out "$work/again" >"$work/log" 2>&1 & pid=$!
+timeout 20 "$bin" shot --quality 95 --debug-plain "$work/again" >"$work/log" 2>&1 & pid=$!
 sleep 2; dialog_open && d=1 || d=0; finish
 [ $rc$d = 00 ]; check $? "second start asks nothing"
 
@@ -89,7 +89,7 @@ for t in 1 2 3; do
   x=1280; [ $((t%2)) = 1 ] && x=720
   start "rot$t" 12; layout "Meta-0:0,0,1,$t,1" "Meta-1:$x,0,1,0,0"; sleep 2; paint '#20a040'; dialog_open && d=1 || d=0; finish
   [ $rc$d = 00 ]; check $? "transform $t while running, no dialog"; same "$work/rot$t" "transform $t"
-  timeout 20 "$bin" shot --quality 95 --out "$work/rots$t" >"$work/log" 2>&1; same "$work/rots$t" "transform $t at start"
+  timeout 20 "$bin" shot --quality 95 --debug-plain "$work/rots$t" >"$work/log" 2>&1; same "$work/rots$t" "transform $t at start"
   both; sleep 2
 done
 start scale 12; layout Meta-0:0,0,1.25,0,1 Meta-1:1024,0,1,0,0; sleep 2; paint '#a0a020'; finish; check $rc "scale while running"
@@ -108,7 +108,7 @@ m /org/freedesktop/login1 org.freedesktop.DBus.Mock.AddObject "$sess" org.freede
 m /org/freedesktop/login1 org.freedesktop.DBus.Mock.AddObject /org/freedesktop/login1/user/self org.freedesktop.login1.User "{'Display': <('test', objectpath '$sess')>}" "@a(ssss) []"
 locked() { m "$sess" org.freedesktop.DBus.Properties.Set org.freedesktop.login1.Session LockedHint "<$1>"; }
 start lock 10; locked true; sleep 2; a=$(ls "$out" | wc -l); sleep 3; b=$(ls "$out" | wc -l)
-timeout 20 "$bin" shot >"$work/shot" 2>&1; [ $? = 1 ] && grep -q 'screen is locked' "$work/shot"; check $? "shot refuses when locked"
+timeout 20 "$bin" shot --dry-run >"$work/shot" 2>&1; [ $? = 1 ] && grep -q 'screen is locked' "$work/shot"; check $? "shot refuses when locked"
 locked false; finish; c=$(ls "$out" | wc -l)
 [ "$a" = "$b" ] && [ "$a" -gt 0 ] && [ "$c" -gt "$b" ] && [ $rc = 0 ]; check $? "paused while locked ($a, $b, $c)"
 grep -q 'capture paused' "$work/log" && grep -q 'capture resumed' "$work/log"; check $? "pause and resume are reported"
@@ -116,13 +116,13 @@ grep -q 'capture paused' "$work/log" && grep -q 'capture resumed' "$work/log"; c
 
 # Only one screen chosen: the other one must be reported.
 mv "$HOME/.local/state/wayrecall/portal-token" "$work/token"
-timeout 60 "$bin" shot >"$work/log" 2>&1 & pid=$!
+timeout 60 "$bin" shot --dry-run >"$work/log" 2>&1 & pid=$!
 python3 -I "$here/consent.py" 1; finish
 [ $rc = 0 ] && grep -q '^Meta-0 ' "$work/log" && grep -q 'Meta-1 is connected but NOT captured' "$work/log" && ! grep -q '^Meta-1 [0-9]' "$work/log"; check $? "unchosen screen is reported"
 
 start stop 30; before=$(date +%s); ev 'Main.panel.statusArea.screenSharing._stopSharing()' >/dev/null; finish
 [ $rc = 1 ] && [ $(($(date +%s) - before)) -lt 6 ] && grep -q 'sharing was stopped' "$work/log"; check $? "stop from the panel ends the run"
-timeout 20 "$bin" shot >"$work/log" 2>&1; check $? "can be started again after a stop"
+timeout 20 "$bin" shot --dry-run >"$work/log" 2>&1; check $? "can be started again after a stop"
 
 [ $fails = 0 ] || { cat "$work/log"; tail -8 "$work/xdpg.log" "$work/xdp.log"; }
 echo "failures: $fails"; exit $((fails>0))

@@ -15,7 +15,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-rustix = { version = "1", features = ["event", "fs", "mm"] }
+rustix = { version = "1", features = ["event", "fs", "mm", "process", "termios"] }
+signal-hook = "0.3"
+jiff = "0.2"
+wayrecall-core = { path = "crates/core" }
+zeroize = "1"
 
 [workspace]
 members = ["crates/core"]
