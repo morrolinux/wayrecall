@@ -65,14 +65,22 @@ at 400 400; echo "wheel -8" >&9; sleep 2; shot 08b-zoomed; over 08-result 08b-zo
 echo "down middle" >&9; echo "drag 600 500" >&9; sleep .6; echo "up middle" >&9; sleep 1; shot 08c-moved; over 08b-zoomed 08c-moved 0.05; check $? "the middle button moves it"
 echo "wheel 40" >&9; sleep 2; shot 08d-back; over 08-result 08d-back 0.01; [ $? = 1 ]; check $? "magnified no more: as at first"
 at 400 400; echo "click right" >&9; sleep 1; at 440 415; echo click >&9; sleep 3; wl-paste --list-types | grep -q image/png; check $? "the picture is copied"
-at 1450 400; sleep 1; shot 08e-text; echo "wheel 25" >&9; sleep 3; shot 08f-text; part 08e-text 08f-text 0 820 90 850; check $? "scrolling the text moves the time"
+at 1450 200; sleep 1; shot 08e-text; echo "wheel 25" >&9; sleep 3; shot 08f-text; part 08e-text 08f-text 0 820 90 850; check $? "scrolling the text moves the time"
 sleep 3; shot 08g-text; part 08f-text 08g-text 1300 40 1600 800; [ $? = 1 ]; check $? "and the text stays where it was put"
 at 400 400
-key Escape; sleep 2; shot 09-scene; key Escape; sleep 1; shot 10-back; over 09-scene 10-back 0.05; check $? "Escape: all screens, then back"
+key Escape; sleep 2; shot 09-scene
+click 40 874; at 400 400; sleep 1; shot 09h-hidden; over 09-scene 09h-hidden 0.02; check $? "a click on its lane hides a screen"
+click 40 874; at 400 400; sleep 1; shot 09i-shown; over 09-scene 09i-shown 0.005; [ $? = 1 ]; check $? "and shows it again"
+key a; key a; sleep 1; shot 09j-faster; key space; sleep 1; part 09-scene 09j-faster 820 825 960 850; check $? "A plays faster, and says how much"
+key Escape; sleep 1; shot 10-back; over 09-scene 10-back 0.05; check $? "Escape: all screens, then back"
 click 150 160 4; key Escape; sleep 2; shot 11-scene; drag 436 560 600 560; shot 11b-resized; over 11-scene 11b-resized 0.02; check $? "an edge can be dragged"
 key Escape; sleep 1; ctrl f; ctrl a; key BackSpace; sleep 2; click 420 160 5; shot 12-scene; over 10-back 12-scene 0.05; check $? "a card opens its scene"
 key space; sleep 2; shot 13-playing; kill -0 $p; check $? "playing without a sound card does no harm"
 key Escape; sleep 1; key Escape; sleep 1
+at 800 600; sleep 1; shot 15-all
+click 995 20; click 880 113; click 955 176 3; shot 15b-week; over 15-all 15b-week 0.05; check $? "a range without words: only those days"
+part 15-all 15b-week 500 40 1100 66; check $? "and what they take, under the search"
+click 995 20; click 740 113; click 955 176 3; shot 15c-all; part 15-all 15c-all 500 40 1100 66; [ $? = 1 ]; check $? "any time again: all of them"
 sleep 65; at 500 500; sleep 1; shot 14-relocked; over 01-locked 14-relocked 0.02; [ $? = 1 ]; check $? "locked again after a minute without use"
 kill -0 $p; check $? "still running"
 grep -i -E 'panic|error' "$work/log" | head; ! grep -qi panic "$work/log"; check $? "no panic"

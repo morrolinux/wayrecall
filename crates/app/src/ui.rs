@@ -13,6 +13,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::player::Player;
 use crate::prefs::Prefs;
 use crate::scene::View;
+use crate::settings::{later, take, Pending, Probed};
 use crate::times;
 use crate::worker::{Answer, Ask, Key, Size, Worker};
 
@@ -29,6 +30,8 @@ fn kept(size: Size) -> usize {
 const TROUBLES: usize = 3;
 /// How long what was just done is said.
 const NOTICE: Duration = Duration::from_secs(6);
+/// How often the size of the archive is looked at again.
+const MEASURE: Duration = Duration::from_secs(10 * 60);
 /// The next search: zero is none.
 static SEARCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -162,6 +165,22 @@ impl SearchState {
         self.waiting = false;
     }
 
+    /// The days asked for, from and to, either open; none for any time.
+    pub fn days(&self) -> Option<(Option<Date>, Option<Date>)> {
+        let days = match self.range {
+            Range::All => return None,
+            Range::Days(n) => {
+                let today = times::today();
+                (
+                    today.checked_sub(jiff::Span::new().days(n - 1)).ok(),
+                    Some(today),
+                )
+            }
+            Range::Custom => (self.from.trim().parse().ok(), self.to.trim().parse().ok()),
+        };
+        (days != (None, None)).then_some(days)
+    }
+
     fn filter(&self) -> Filter {
         if let Some((from, to)) = self.within {
             return Filter { from, to };
@@ -187,6 +206,8 @@ impl SearchState {
 
 /// Everything that exists only while unlocked.
 pub struct Open {
+    /// Only for what needs no key: the size of the packs.
+    store: Store,
     pub worker: Worker,
     pub dates: Vec<Date>,
     pub days: HashMap<Date, Loaded>,
@@ -205,6 +226,12 @@ pub struct Open {
     pub scroll_to: Option<f32>,
     /// Where the days are, and what of them is seen.
     pub rail: crate::home::Rail,
+    /// What the archive takes, and when it was last looked at.
+    pub size: Option<u64>,
+    /// What the packs of each day take.
+    pub day_sizes: std::collections::BTreeMap<Date, u64>,
+    measuring: Option<Pending<(u64, std::collections::BTreeMap<Date, u64>)>>,
+    measured: Option<Instant>,
     /// What was just done, and when.
     notice: Option<(String, Instant)>,
     /// The options of the search are open.
@@ -213,6 +240,53 @@ pub struct Open {
 }
 
 impl Open {
+    /// The days recorded, the newest first: those asked for, if the search
+    /// says which.
+    pub fn shown_dates(&self) -> Vec<Date> {
+        let Some((from, to)) = self.search.days() else {
+            return self.dates.clone();
+        };
+        self.dates
+            .iter()
+            .filter(|d| from.is_none_or(|f| **d >= f) && to.is_none_or(|t| **d <= t))
+            .copied()
+            .collect()
+    }
+
+    /// From when to when, how many scenes were found, and what it takes.
+    fn summary(&self) -> Option<String> {
+        let dates = self.shown_dates();
+        let filtered = self.search.days().is_some();
+        let mut parts = Vec::new();
+        if let Some(Ok(found)) = &self.search.results {
+            parts.push(match found.len() {
+                1 => "1 scene".to_owned(),
+                n => format!("{n} scenes"),
+            });
+        }
+        let day = |d: &Date| d.strftime("%-d %B %Y").to_string();
+        match (dates.last(), dates.first()) {
+            (Some(first), Some(last)) if first == last => parts.push(day(first)),
+            (Some(first), Some(last)) => parts.push(format!("{} – {}", day(first), day(last))),
+            _ if filtered => parts.push("Nothing recorded in these days".to_owned()),
+            _ => return None,
+        }
+        let size = match filtered {
+            // The packs of the days shown.
+            true => {
+                let (from, to) = (dates.last()?, dates.first()?);
+                let sum: u64 = self.day_sizes.range(*from..=*to).map(|(_, n)| n).sum();
+                (!self.day_sizes.is_empty()).then_some(sum)
+            }
+            // All of the archive.
+            false => self.size,
+        };
+        if let Some(size) = size {
+            parts.push(crate::estimate::size(size as f64));
+        }
+        Some(parts.join("   ·   "))
+    }
+
     pub fn want_day(&mut self, date: Date) {
         if !self.days.contains_key(&date) && self.asked.insert(date) {
             self.worker.ask(Ask::Day(date));
@@ -318,7 +392,27 @@ impl Open {
         None
     }
 
+    /// Looks at the size of the archive, if not just done.
+    fn measure(&mut self, ctx: &egui::Context, archive: &std::path::Path) {
+        if let Some((size, days)) = take(&self.measuring) {
+            self.size = Some(size);
+            self.day_sizes = days;
+            self.measuring = None;
+        }
+        let due = self.measured.is_none_or(|at| at.elapsed() >= MEASURE);
+        if due && self.measuring.is_none() {
+            let archive = archive.to_owned();
+            let store = self.store.clone();
+            self.measuring = Some(later(ctx, move || {
+                let days = crate::estimate::by_day(&store, &archive);
+                (crate::estimate::on_disk(&archive), days)
+            }));
+            self.measured = Some(Instant::now());
+        }
+    }
+
     fn refresh(&mut self) {
+        self.measured = None;
         self.worker.ask(Ask::Refresh);
         self.indexing = true;
         // Only the last days can have grown.
@@ -345,6 +439,9 @@ pub struct App {
     archive: std::path::PathBuf,
     /// Open also while locked: they are not encrypted.
     settings: Option<crate::settings::Panel>,
+    /// The screens connected now, as the recorder finds them.
+    probing: Option<Pending<Vec<Probed>>>,
+    monitors: Vec<(String, String)>,
 }
 
 impl App {
@@ -366,7 +463,30 @@ impl App {
             params: Params::default(),
             archive,
             settings: None,
+            probing: Some(later(&cc.egui_ctx, crate::settings::probe)),
+            monitors: Vec::new(),
         }
+    }
+
+    /// How things are shown: those of the open archive, or else as saved.
+    fn prefs(&self) -> Prefs {
+        match &self.open {
+            Some(open) => open.prefs.clone(),
+            None => {
+                let mut prefs = Prefs::load();
+                prefs.learn(&self.monitors);
+                prefs
+            }
+        }
+    }
+
+    fn open_settings(&mut self, ctx: &egui::Context) {
+        let (store, archive) = (self.store.clone(), self.archive.clone());
+        let seen = self.open.as_ref().map(|o| o.screens()).unwrap_or_default();
+        let prefs = self.prefs();
+        self.settings = Some(crate::settings::Panel::new(
+            ctx, store, archive, seen, prefs,
+        ));
     }
 
     fn settings_button(&mut self, ui: &mut Ui) {
@@ -374,13 +494,7 @@ impl App {
         let clicked =
             crate::chrome::icon_button(ui, "Settings", on, crate::settings::gear).clicked();
         if clicked && !on {
-            let (store, archive) = (self.store.clone(), self.archive.clone());
-            self.settings = Some(crate::settings::Panel::new(
-                ui.ctx(),
-                store,
-                archive,
-                Vec::new(),
-            ));
+            self.open_settings(&ui.ctx().clone());
         }
     }
 
@@ -408,6 +522,10 @@ impl App {
         match started {
             Ok(worker) => {
                 self.unlocking = true;
+                let mut prefs = Prefs::load();
+                if prefs.learn(&self.monitors) {
+                    prefs.save();
+                }
                 self.open = Some(Box::new(Open {
                     worker,
                     dates: Vec::new(),
@@ -418,12 +536,17 @@ impl App {
                     view: None,
                     player: Player::new(),
                     params: self.params.clone(),
-                    prefs: Prefs::load(),
+                    prefs,
                     tuning: false,
                     indexing: true,
                     jump: None,
                     scroll_to: None,
                     rail: Default::default(),
+                    size: None,
+                    day_sizes: Default::default(),
+                    store: self.store.clone(),
+                    measuring: None,
+                    measured: None,
                     notice: None,
                     options: false,
                     troubles: VecDeque::new(),
@@ -515,9 +638,29 @@ impl eframe::App for App {
         if self.open.is_some() && self.used.elapsed() >= self.lock_after {
             self.lock(&ctx);
         }
+        if let Some(probed) = take(&self.probing) {
+            self.probing = None;
+            self.monitors = Probed::named(&probed);
+            if let Some(open) = &mut self.open {
+                if open.prefs.learn(&self.monitors) {
+                    open.prefs.save();
+                }
+            }
+        }
+        if let Some(open) = &mut self.open {
+            open.measure(&ctx, &self.archive);
+        }
         self.shown(ui);
         if let Some(panel) = &mut self.settings {
-            if !panel.show(&ctx) {
+            let open = panel.show(&ctx);
+            // Changed there, and saved: shown so here at once.
+            if let Some(o) = &mut self.open {
+                let p = panel.prefs();
+                o.prefs.monitors = p.monitors.clone();
+                o.prefs.monitor_names = p.monitor_names;
+                o.prefs.hours = p.hours;
+            }
+            if !open {
                 self.settings = None;
             }
         }
@@ -528,21 +671,23 @@ impl eframe::App for App {
 impl App {
     fn shown(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        let settings = self.settings.is_some();
         let Some(open) = self.open.as_mut().filter(|_| !self.unlocking) else {
             self.locked(ui);
             return;
         };
         ctx.request_repaint_after(Duration::from_secs(5));
-        let pressed = bar(open, ui, self.settings.is_some());
-        if pressed.settings && self.settings.is_none() {
-            let (store, archive) = (self.store.clone(), self.archive.clone());
-            let seen = open.screens();
-            self.settings = Some(crate::settings::Panel::new(&ctx, store, archive, seen));
-        }
+        let pressed = bar(open, ui, settings);
         if pressed.lock {
             self.lock(&ctx);
             return;
         }
+        if pressed.settings && !settings {
+            self.open_settings(&ctx);
+        }
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
         open.search_if_changed();
         if open.view.is_some() {
             crate::scene::show(open, ui);
@@ -593,7 +738,10 @@ fn bar(open: &mut Open, ui: &mut Ui, settings: bool) -> Pressed {
         if open.tuning {
             tuning.highlight();
         }
-        thumbnails(open, &mut right);
+        // In a scene each screen is shown, or hidden, from its lane.
+        if open.view.is_none() {
+            thumbnails(open, &mut right);
+        }
         if open.searching().waiting || open.indexing {
             right.spinner();
             if open.indexing {
@@ -610,6 +758,17 @@ fn bar(open: &mut Open, ui: &mut Ui, settings: bool) -> Pressed {
             options(open, ui, field, toggle.as_ref());
         }
 
+        if open.view.is_none() {
+            if let Some(said) = open.summary() {
+                ui.add_space(4.0);
+                ui.vertical_centered(|ui| {
+                    ui.weak(said).on_hover_text(
+                        "The days recorded and what they take on disk: all of them, \
+                         or those the search asks for",
+                    )
+                });
+            }
+        }
         if open.tuning {
             tune(open, ui);
         }
@@ -719,7 +878,7 @@ fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) -> Option<egui::Respon
 }
 
 pub fn close(open: &mut Open) {
-    open.player.stop();
+    open.player.pause();
     open.view = None;
 }
 
@@ -837,8 +996,9 @@ fn thumbnails(open: &mut Open, ui: &mut Ui) {
             for screen in &screens {
                 let mut on = open.prefs.shows(screen);
                 let may = !on || open.prefs.may_hide(screen, &screens);
+                let label = open.prefs.label(screen);
                 if ui
-                    .add_enabled(may, egui::Checkbox::new(&mut on, screen))
+                    .add_enabled(may, egui::Checkbox::new(&mut on, label))
                     .changed()
                 {
                     if on {

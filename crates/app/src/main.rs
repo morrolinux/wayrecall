@@ -2,6 +2,7 @@
 
 mod chrome;
 mod composite;
+mod estimate;
 mod home;
 mod player;
 mod prefs;

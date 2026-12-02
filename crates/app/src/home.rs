@@ -61,6 +61,7 @@ pub fn show(open: &mut Open, ui: &mut Ui) {
         });
         let words = open.search.words.clone();
         open.view = Some(View::new(c.date, c.scene, c.at, c.screen, &words));
+        open.player.set_speed(1);
     }
 }
 
@@ -77,9 +78,13 @@ fn height(open: &Open, date: Date, columns: usize) -> f32 {
 }
 
 fn timeline(open: &mut Open, ui: &mut Ui) -> Option<Chosen> {
-    let dates = open.dates.clone();
+    let dates = open.shown_dates();
     if dates.is_empty() {
-        ui.centered_and_justified(|ui| ui.weak("Nothing recorded yet"));
+        let said = match open.search.days() {
+            Some(_) => "Nothing recorded in these days",
+            None => "Nothing recorded yet",
+        };
+        ui.centered_and_justified(|ui| ui.weak(said));
         return None;
     }
     let columns = columns(ui.available_width() - 16.0);
@@ -192,7 +197,6 @@ impl Rail {
 fn results_grid(open: &mut Open, ui: &mut Ui, found: &[(Date, SceneHit)]) -> Option<Chosen> {
     let columns = columns(ui.available_width() - 16.0);
     let rows = found.len().div_ceil(columns);
-    ui.label(ui::small(format!("{} scenes", found.len())));
     let mut chosen = None;
     egui::ScrollArea::vertical()
         .id_salt("results")
@@ -385,7 +389,12 @@ fn card(
             marked(&mut job, near, &words, &font, plain);
         }
         None => job.append(
-            &scene.screens.join(" "),
+            &scene
+                .screens
+                .iter()
+                .map(|s| open.prefs.label(s))
+                .collect::<Vec<_>>()
+                .join(" · "),
             0.0,
             format(&font, ui.visuals().weak_text_color()),
         ),

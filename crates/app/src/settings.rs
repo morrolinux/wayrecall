@@ -15,6 +15,8 @@ use wayrecall_core::retention::Retention;
 use wayrecall_core::settings::{AudioSource, Settings, INTERVAL};
 use wayrecall_core::store::Store;
 
+use crate::estimate;
+use crate::prefs::Prefs;
 use crate::ui::ACCENT;
 
 const UNIT: &str = "wayrecall.service";
@@ -38,13 +40,31 @@ struct Service {
     /// Whether what is said can be written down.
     model: Option<bool>,
     /// The screens connected now.
-    screens: Vec<String>,
+    screens: Vec<Probed>,
+}
+
+/// A screen connected now, as the recorder finds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Probed {
+    pub name: String,
+    pub pixels: Option<[u32; 2]>,
+    /// What the monitor is called, if the compositor says.
+    pub monitor: Option<String>,
+}
+
+impl Probed {
+    /// Its connector, and its monitor if known.
+    pub fn named(all: &[Probed]) -> Vec<(String, String)> {
+        all.iter()
+            .filter_map(|p| Some((p.name.clone(), p.monitor.clone()?)))
+            .collect()
+    }
 }
 
 /// Something that takes a while, done away from the window.
-type Pending<T> = Arc<Mutex<Option<T>>>;
+pub type Pending<T> = Arc<Mutex<Option<T>>>;
 
-fn later<T: Send + 'static>(
+pub fn later<T: Send + 'static>(
     ctx: &egui::Context,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Pending<T> {
@@ -58,7 +78,7 @@ fn later<T: Send + 'static>(
     slot
 }
 
-fn take<T>(pending: &Option<Pending<T>>) -> Option<T> {
+pub fn take<T>(pending: &Option<Pending<T>>) -> Option<T> {
     pending
         .as_ref()
         .and_then(|p| p.lock().unwrap_or_else(|e| e.into_inner()).take())
@@ -82,10 +102,21 @@ pub struct Panel {
     said: Option<String>,
     /// Screens seen in the archive, if it is open.
     seen: Vec<String>,
+    /// How this app shows things: saved as soon as changed.
+    prefs: Prefs,
+    /// What the archive takes now.
+    measuring: Option<Pending<u64>>,
+    used: Option<u64>,
 }
 
 impl Panel {
-    pub fn new(ctx: &egui::Context, store: Store, archive: PathBuf, seen: Vec<String>) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        store: Store,
+        archive: PathBuf,
+        seen: Vec<String>,
+        prefs: Prefs,
+    ) -> Self {
         let mut problems = Vec::new();
         let settings = store.settings().unwrap_or_else(|e| {
             problems.push(format!("settings: {e:#}"));
@@ -97,6 +128,8 @@ impl Panel {
         });
         let problem = (!problems.is_empty()).then(|| problems.join("; "));
         let recorder = recorder();
+        let folder = archive.clone();
+        let measuring = Some(later(ctx, move || estimate::on_disk(&folder)));
         let mut panel = Self {
             tab: Tab::Recorder,
             store,
@@ -112,6 +145,9 @@ impl Panel {
             doing: None,
             said: None,
             seen,
+            prefs,
+            measuring,
+            used: None,
         };
         panel.look(ctx);
         panel
@@ -122,11 +158,22 @@ impl Panel {
         self.looking = Some(later(ctx, move || look(recorder.as_deref())));
     }
 
+    pub fn prefs(&self) -> &Prefs {
+        &self.prefs
+    }
+
     /// Whether it stays open.
     pub fn show(&mut self, ctx: &egui::Context) -> bool {
         if let Some(service) = take(&self.looking) {
+            if self.prefs.learn(&Probed::named(&service.screens)) {
+                self.prefs.save();
+            }
             self.service = service;
             self.looking = None;
+        }
+        if let Some(used) = take(&self.measuring) {
+            self.used = Some(used);
+            self.measuring = None;
         }
         if let Some((what, pending)) = &self.doing {
             if let Some(done) = take(&Some(pending.clone())) {
@@ -355,7 +402,9 @@ impl Panel {
                     if ui.radio_value(&mut all, true, "All of them").clicked() {
                         s.screens.clear();
                     }
-                    let mut known: Vec<String> = self.service.screens.clone();
+                    let connected: Vec<String> =
+                        self.service.screens.iter().map(|p| p.name.clone()).collect();
+                    let mut known = connected.clone();
                     known.extend(self.seen.iter().cloned());
                     known.extend(s.screens.iter().cloned());
                     known.sort();
@@ -369,12 +418,14 @@ impl Panel {
                     if !s.screens.is_empty() {
                         for name in &known {
                             let mut on = s.screens.contains(name);
-                            let connected = self.service.screens.contains(name);
-                            let label = if connected {
-                                name.clone()
-                            } else {
-                                format!("{name} (not connected now)")
+                            let shown = self.prefs.label(name);
+                            let mut label = match shown == *name {
+                                true => name.clone(),
+                                false => format!("{shown} ({name})"),
                             };
+                            if !connected.contains(name) {
+                                label += ", not connected now";
+                            }
                             // One at least.
                             let last = on && s.screens.len() == 1;
                             let response =
@@ -388,6 +439,25 @@ impl Panel {
                             }
                         }
                     }
+                });
+                ui.end_row();
+                ui.label("Called");
+                ui.vertical(|ui| {
+                    let mut by_monitor = self.prefs.by_monitor();
+                    let example = self.prefs.monitors.iter().next();
+                    let monitor = match example {
+                        Some((screen, monitor)) => format!("By monitor, as {monitor} for {screen}"),
+                        None => "By monitor, where the desktop tells".to_owned(),
+                    };
+                    let changed = ui.radio_value(&mut by_monitor, true, monitor).changed()
+                        | ui
+                            .radio_value(&mut by_monitor, false, "By connector, as DP-1")
+                            .changed();
+                    if changed {
+                        self.prefs.monitor_names = Some(by_monitor);
+                        self.prefs.save();
+                    }
+                    ui.weak("In this app, at once.");
                 });
                 ui.end_row();
             });
@@ -448,9 +518,53 @@ impl Panel {
         );
     }
 
+    /// Width and height of the screens that would be recorded: those
+    /// chosen, or else all those connected, or seen; of a common size when
+    /// not known.
+    fn recorded(&self) -> Vec<[u32; 2]> {
+        const COMMON: [u32; 2] = [1920, 1080];
+        let connected = &self.service.screens;
+        let pixels = |name: &String| {
+            connected
+                .iter()
+                .find(|p| p.name == *name)
+                .and_then(|p| p.pixels)
+                .unwrap_or(COMMON)
+        };
+        if !self.settings.screens.is_empty() {
+            return self.settings.screens.iter().map(pixels).collect();
+        }
+        if !connected.is_empty() {
+            return connected
+                .iter()
+                .map(|p| p.pixels.unwrap_or(COMMON))
+                .collect();
+        }
+        match self.seen.len() {
+            0 => vec![COMMON],
+            n => vec![COMMON; n],
+        }
+    }
+
     fn keep_tab(&mut self, ui: &mut Ui) {
+        let screens = self.recorded();
+        let mut hours = self.prefs.hours();
+        let estimate = estimate::estimate(&estimate::Input {
+            settings: &self.settings,
+            retention: &self.retention,
+            screens: &screens,
+            hours_a_day: f64::from(hours),
+        });
+        let of = |level| {
+            estimate
+                .levels
+                .iter()
+                .find(|(l, _)| *l == level)
+                .map(|(_, r)| *r)
+                .unwrap_or_default()
+        };
         egui::Grid::new("keep")
-            .num_columns(3)
+            .num_columns(4)
             .spacing([18.0, 12.0])
             .show(ui, |ui| {
                 for level in Level::ALL {
@@ -469,6 +583,7 @@ impl Panel {
                         egui::DragValue::new(&mut n).range(1..=3650).suffix(" days"),
                     );
                     ui.checkbox(&mut forever, "Forever");
+                    ui.weak(estimate::range(of(level)));
                     ui.end_row();
                     days = (!forever).then_some(n);
                     // Only days of one or more: always accepted.
@@ -476,6 +591,59 @@ impl Panel {
                 }
             });
         ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(6.0);
+        egui::Grid::new("estimate")
+            .num_columns(2)
+            .spacing([18.0, 10.0])
+            .show(ui, |ui| {
+                ui.label("Space it takes");
+                let mut total = RichText::new(estimate::range(estimate.total)).strong();
+                if estimate.forever {
+                    total = RichText::new(format!(
+                        "{} for each year, and growing",
+                        estimate::range(estimate.total)
+                    ))
+                    .strong();
+                }
+                let n = screens.len();
+                ui.label(total).on_hover_text(format!(
+                    "Estimated for {n} screen{} and {} audio track{}, as the settings say. \
+                     The least is for a quiet use, mostly reading; the most for screens that \
+                     change all the time, and sound all day. The search index is not counted.",
+                    if n == 1 { "" } else { "s" },
+                    self.settings.audio.len(),
+                    if self.settings.audio.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                ));
+                ui.end_row();
+                ui.label("At the PC");
+                let response = ui.add(
+                    egui::DragValue::new(&mut hours)
+                        .range(0.5..=24.0)
+                        .speed(0.1)
+                        .max_decimals(1)
+                        .suffix(" hours a day"),
+                );
+                if response.changed() {
+                    self.prefs.hours = Some(hours);
+                }
+                // Once, not at each step of a drag.
+                if response.drag_stopped() || response.lost_focus() {
+                    self.prefs.save();
+                }
+                ui.end_row();
+                ui.label("Now");
+                match self.used {
+                    Some(used) => ui.label(estimate::size(used as f64)),
+                    None => ui.weak("…"),
+                };
+                ui.end_row();
+            });
+        ui.add_space(10.0);
         ui.weak(
             "Text is the index of everything else, so nothing is kept longer than text. \
              What is past its time is deleted by the recorder while it runs.",
@@ -521,15 +689,8 @@ fn look(recorder: Option<&Path>) -> Service {
         })
     };
     let model = quiet(&["speech", "status"]).map(|o| o.status.success());
-    // "  NAME at X,Y" under "outputs:".
     let screens = quiet(&["probe"])
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| l.starts_with("  ") && l.contains(" at "))
-                .filter_map(|l| l.trim().split(" at ").next().map(str::to_owned))
-                .collect()
-        })
+        .map(|o| probed(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
     Service {
         installed: !enabled.is_empty() && enabled != "not-found",
@@ -539,6 +700,43 @@ fn look(recorder: Option<&Path>) -> Service {
         model,
         screens,
     }
+}
+
+/// The screens connected now, as the recorder finds them.
+pub fn probe() -> Vec<Probed> {
+    let Some(recorder) = recorder() else {
+        return Vec::new();
+    };
+    Command::new(recorder)
+        .arg("probe")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map(|o| probed(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+/// "  NAME at X,Y size WxH named MONITOR" under "outputs:"; older recorders
+/// stop after the place.
+fn probed(out: &str) -> Vec<Probed> {
+    out.lines()
+        .filter(|l| l.starts_with("  ") && l.contains(" at "))
+        .filter_map(|l| {
+            let (name, rest) = l.trim().split_once(" at ")?;
+            let (rest, monitor) = match rest.split_once(" named ") {
+                Some((rest, monitor)) => (rest, Some(wayrecall_view::printable(monitor.trim()))),
+                None => (rest, None),
+            };
+            let pixels = rest.split_once(" size ").and_then(|(_, size)| {
+                let (w, h) = size.trim().split_once('x')?;
+                Some([w.parse().ok()?, h.parse().ok()?])
+            });
+            Some(Probed {
+                name: name.to_owned(),
+                pixels,
+                monitor: monitor.filter(|m| !m.is_empty()),
+            })
+        })
+        .collect()
 }
 
 fn systemctl(args: &[&str]) -> Result<(), String> {
@@ -585,4 +783,30 @@ pub fn gear(p: &egui::Painter, r: egui::Rect, c: Color32) {
         .collect();
     p.add(egui::Shape::closed_line(points, egui::Stroke::new(1.4, c)));
     p.circle_stroke(center, outer * 0.32, egui::Stroke::new(1.4, c));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_the_recorder_finds() {
+        let out = "outputs:\n  DP-1 at 1920,864 size 2560x1440 named Samsung LS24AG32x\n  \
+                   HDMI-A-1 at 0,0\next-image-copy-capture: no\n";
+        assert_eq!(
+            probed(out),
+            [
+                Probed {
+                    name: "DP-1".into(),
+                    pixels: Some([2560, 1440]),
+                    monitor: Some("Samsung LS24AG32x".into()),
+                },
+                Probed {
+                    name: "HDMI-A-1".into(),
+                    pixels: None,
+                    monitor: None,
+                },
+            ]
+        );
+    }
 }

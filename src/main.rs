@@ -680,7 +680,16 @@ fn probe() -> Result<()> {
     let globals = capture::wayland::probe()?;
     println!("outputs:");
     for o in &globals.outputs {
-        println!("  {} at {},{}", o.name, o.position.0, o.position.1);
+        // Read by the app: the name, then " at ", as before.
+        let [w, h] = o.pixels();
+        print!(
+            "  {} at {},{} size {w}x{h}",
+            o.name, o.position.0, o.position.1
+        );
+        match o.monitor() {
+            Some(monitor) => println!(" named {monitor}"),
+            None => println!(),
+        }
     }
     let yes_no = |b| if b { "yes" } else { "no" };
     println!(

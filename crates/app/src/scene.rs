@@ -1,7 +1,7 @@
 //! One scene: the screens in their places, time from left to right, and what
 //! was said.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Painter, Rect, Sense, Stroke,
@@ -95,7 +95,8 @@ impl Zoom {
 }
 
 const LANE: f32 = 20.0;
-const LANE_NAME: f32 = 92.0;
+/// Room for the names of the lanes: at least an icon, at most this.
+const LANE_NAME: std::ops::RangeInclusive<f32> = 36.0..=200.0;
 /// Sound is fetched this far ahead.
 const AHEAD: u64 = 60_000;
 /// Text read this long before a picture may not be on it any more.
@@ -107,6 +108,10 @@ pub struct View {
     at: u64,
     /// The screen shown alone.
     alone: Option<String>,
+    /// Screens hidden and tracks not heard, by a click on their lane.
+    off: HashSet<String>,
+    /// What the text of the screens took, the last time.
+    texts_height: f32,
     /// How it is magnified.
     zoom: Option<Zoom>,
     layouts: HashMap<Vec<String>, Layout>,
@@ -125,6 +130,8 @@ impl View {
             scene,
             at,
             alone,
+            off: HashSet::new(),
+            texts_height: 0.0,
             zoom: None,
             layouts: HashMap::new(),
             problem: None,
@@ -182,10 +189,11 @@ pub fn show(open: &mut Open, ui: &mut Ui) {
         return;
     };
     let mut keep = keys(open, &mut view, &day, ui);
+    open.player.mute(&view.off);
     if open.player.playing() {
         view.at = open.player.at();
         if view.at >= view.scene.end {
-            open.player.stop();
+            open.player.pause();
             view.at = view.scene.end - 1;
         }
         fetch(open, &view, &day);
@@ -220,8 +228,13 @@ fn keys(open: &mut Open, view: &mut View, day: &Day, ui: &Ui) -> bool {
     if pressed(Key::Space) {
         toggle(open, view);
     }
+    if pressed(Key::A) {
+        faster(open, view);
+    }
     let shown = |s: &&Shot| {
-        view.scene.contains(s.unix_ms) && view.alone.as_ref().is_none_or(|a| *a == s.screen)
+        view.scene.contains(s.unix_ms)
+            && !view.off.contains(&s.screen)
+            && view.alone.as_ref().is_none_or(|a| *a == s.screen)
     };
     let mut to = None;
     if pressed(Key::ArrowRight) {
@@ -260,14 +273,26 @@ fn play(open: &mut Open, view: &mut View) {
 
 fn toggle(open: &mut Open, view: &mut View) {
     if open.player.playing() {
-        open.player.stop();
+        open.player.pause();
     } else {
         play(open, view);
     }
 }
 
+/// Twice as fast, up to the fastest. Plays if it was not.
+fn faster(open: &mut Open, view: &mut View) {
+    let speed = open.player.speed();
+    open.player.set_speed(speed * 2);
+    if !open.player.playing() {
+        play(open, view);
+    }
+}
+
 fn fetch(open: &mut Open, view: &View, day: &Day) {
-    for sound in &day.sounds {
+    if !open.player.heard() {
+        return;
+    }
+    for sound in day.sounds.iter().filter(|s| !view.off.contains(&s.track)) {
         // The longest piece lasts 30 seconds.
         let near = sound.unix_ms + 30_000 > view.at && sound.unix_ms < view.at + AHEAD;
         if near {
@@ -282,6 +307,9 @@ fn fetch(open: &mut Open, view: &View, day: &Day) {
 /// Whether to stay.
 fn screens(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) -> bool {
     let area = ui.available_rect_before_wrap();
+    if view.alone.as_ref().is_some_and(|a| view.off.contains(a)) {
+        view.alone = None;
+    }
     if let Some(name) = view.alone.clone() {
         let response = ui.allocate_rect(area, Sense::click_and_drag());
         let mut zoom = view
@@ -311,9 +339,16 @@ fn screens(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) -> bool {
     }
     // Each time shown alone, as at first.
     view.zoom = None;
-    let placed = placed(day, &view.scene, view.at);
+    let mut placed = placed(day, &view.scene, view.at);
     if placed.is_empty() {
         ui.centered_and_justified(|ui| ui.weak("Only sound"));
+        return true;
+    }
+    placed.retain(|p| !view.off.contains(&p.name));
+    if placed.is_empty() {
+        ui.centered_and_justified(|ui| {
+            ui.weak("Every screen is hidden: click one in the lanes below")
+        });
         return true;
     }
     let names: Vec<String> = placed.iter().map(|p| format!("{p:?}")).collect();
@@ -327,7 +362,11 @@ fn screens(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) -> bool {
         let rect = layout.rect(s, whole).shrink(2.0);
         let response = ui.interact(rect, ui.scope_id().with(("screen", i)), Sense::click());
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Screen {}", s.name))
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!("Screen {}", open.prefs.label(&s.name)),
+            )
         });
         let painter = ui.painter_at(rect.expand(2.0));
         let large = rect.width() * ui.ctx().pixels_per_point() > 640.0;
@@ -610,7 +649,10 @@ fn play_button(ui: &mut Ui, rect: Rect, playing: bool) -> egui::Response {
     let what = if playing { "Pause" } else { "Play" };
     let response = ui
         .interact(rect, ui.scope_id().with("play"), Sense::click())
-        .on_hover_text(format!("{what} (Space)"));
+        .on_hover_text(format!(
+            "{what} (Space)\nFaster: A, twice as fast each time, up to 128×; \
+             as recorded again once paused"
+        ));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, what));
     let painter = ui.painter();
     let (fill, ink) = if response.hovered() {
@@ -662,7 +704,8 @@ fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
     }
     let mut right = part(ui, egui::Layout::right_to_left(egui::Align::Center));
     if let Some(name) = view.alone.clone() {
-        if right.button(format!("{name}: show all screens")).clicked() {
+        let shown = open.prefs.label(&name);
+        if right.button(format!("{shown}: show all screens")).clicked() {
             view.alone = None;
         }
     }
@@ -680,31 +723,123 @@ fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
     if play_button(ui, button, open.player.playing()).clicked() {
         toggle(open, view);
     }
+    let speed = open.player.speed();
+    if speed > 1 {
+        let mut said = format!("{speed}×");
+        if !open.player.heard() {
+            said += ", no sound";
+        }
+        ui.painter().text(
+            button.right_center() + vec2(10.0, 0.0),
+            Align2::LEFT_CENTER,
+            said,
+            FontId::proportional(13.0),
+            ACCENT,
+        );
+    }
     ui.add_space(4.0);
     let scene = view.scene.clone();
     let rows = scene.screens.len() + scene.tracks.len();
     let size = vec2(ui.available_width(), rows as f32 * LANE + 6.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    let time = Rect::from_min_max(pos2(rect.left() + LANE_NAME, rect.top()), rect.max);
+    // As wide as the longest name of a screen, beside its icon.
+    let widest = scene
+        .screens
+        .iter()
+        .map(|name| {
+            let galley = ui.painter().layout_no_wrap(
+                open.prefs.label(name),
+                FontId::proportional(12.0),
+                Color32::WHITE,
+            );
+            galley.size().x + 36.0
+        })
+        .fold(*LANE_NAME.start(), f32::max)
+        .min(*LANE_NAME.end());
+    let time = Rect::from_min_max(pos2(rect.left() + widest, rect.top()), rect.max);
     let length = (scene.end - scene.start).max(1) as f32;
     let x = |at: u64| {
         let share = at.saturating_sub(scene.start) as f32 / length;
         time.left() + time.width() * share.min(1.0)
     };
     let painter = ui.painter_at(rect);
+    let mut switched = None;
     for (i, name) in scene.screens.iter().chain(&scene.tracks).enumerate() {
         let top = rect.top() + i as f32 * LANE;
         let lane =
             Rect::from_min_size(pos2(time.left(), top + 2.0), vec2(time.width(), LANE - 4.0));
+        let is_screen = i < scene.screens.len();
+        let off = view.off.contains(name);
+        // The name: a click hides the screen, or silences the track.
+        let label = Rect::from_min_max(pos2(rect.left(), top), pos2(time.left() - 4.0, top + LANE));
+        // Screens by name; the tracks by their icon alone.
+        let shown = match is_screen {
+            true => open.prefs.label(name),
+            false => match name.as_str() {
+                "microphone" => "Microphone".to_owned(),
+                "system audio" => "System audio".to_owned(),
+                other => other.to_owned(),
+            },
+        };
+        let named = match shown == *name || !is_screen {
+            true => shown.clone(),
+            false => format!("{shown} ({name})"),
+        };
+        let hover = match (is_screen, off) {
+            (true, false) => format!("{named}: click to hide it"),
+            (true, true) => format!("{named}: hidden, click to show it"),
+            (false, false) => format!("{named}: click to mute it"),
+            (false, true) => format!("{named}: muted, click to hear it"),
+        };
+        let response = ui
+            .interact(label, ui.scope_id().with(("lane", i)), Sense::click())
+            .on_hover_text(hover);
+        response
+            .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, !off, &named));
+        if response.clicked() {
+            switched = Some(name.clone());
+        }
+        let mut ink = match (off, response.hovered()) {
+            (_, true) => ui.visuals().strong_text_color(),
+            (false, false) => ui.visuals().text_color(),
+            (true, false) => ui.visuals().weak_text_color().gamma_multiply(0.6),
+        };
+        if response.hovered() {
+            painter.rect_filled(label, 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        let glyph =
+            Rect::from_center_size(pos2(rect.left() + 11.0, lane.center().y), vec2(13.0, 13.0));
+        let draw: crate::chrome::Draw = match (is_screen, name.as_str()) {
+            (true, _) => crate::chrome::screen,
+            (false, "microphone") => crate::chrome::microphone,
+            _ => crate::chrome::speaker,
+        };
+        if !is_screen && !off {
+            ink = color(name);
+        }
+        draw(&painter, glyph, ink);
+        if off {
+            crate::chrome::struck(&painter, glyph.expand(1.5), ink);
+        }
+        if is_screen {
+            // What does not fit is cut.
+            let clip = Rect::from_min_max(pos2(glyph.right() + 6.0, label.top()), label.max);
+            painter
+                .with_clip_rect(clip.intersect(painter.clip_rect()))
+                .text(
+                    pos2(clip.left(), lane.center().y),
+                    Align2::LEFT_CENTER,
+                    &shown,
+                    FontId::proportional(12.0),
+                    ink,
+                );
+        }
         painter.rect_filled(lane, 2.0, ui.visuals().faint_bg_color);
-        painter.text(
-            pos2(rect.left() + 4.0, lane.center().y),
-            Align2::LEFT_CENTER,
-            name,
-            FontId::proportional(12.0),
-            ui.visuals().weak_text_color(),
-        );
-        if i < scene.screens.len() {
+        let mut painter = painter.clone();
+        if off {
+            painter.multiply_opacity(0.3);
+        }
+        if is_screen {
             for shot in day
                 .shots
                 .iter()
@@ -733,8 +868,18 @@ fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
             painter.circle(mark, 3.5, ACCENT, Stroke::new(1.0, Color32::BLACK));
         }
     }
-    painter.vline(x(view.at), rect.y_range(), Stroke::new(2.0, ACCENT));
-    if let Some(p) = response.interact_pointer_pos() {
+    if let Some(name) = switched {
+        if !view.off.remove(&name) {
+            view.off.insert(name);
+        }
+    }
+    let painter = ui.painter_at(rect);
+    painter.vline(x(view.at), time.y_range(), Stroke::new(2.0, ACCENT));
+    let from_time = ui
+        .input(|i| i.pointer.press_origin())
+        .is_some_and(|p| time.contains(p));
+    let on_time = response.interact_pointer_pos().filter(|_| from_time);
+    if let Some(p) = on_time {
         let share = ((p.x - time.left()) / time.width()).clamp(0.0, 1.0);
         seek(open, view, scene.start + (length * share) as u64);
     }
@@ -753,8 +898,70 @@ fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
         .filter(|s| view.scene.contains(s.unix_ms) && (s.unix_ms..s.end()).contains(&view.at))
         .map(|s| s.unix_ms)
         .max();
+    // The text of the screens, below and apart: as tall as its headers, and
+    // taller when they are opened.
+    let names: Vec<String> = match &view.alone {
+        Some(name) => vec![name.clone()],
+        None => placed(day, &view.scene, view.at)
+            .into_iter()
+            .map(|p| p.name)
+            .filter(|n| !view.off.contains(n))
+            .collect(),
+    };
+    let since = view.scene.start.saturating_sub(SINCE);
+    let pages: Vec<(String, &Page)> = names
+        .into_iter()
+        .filter_map(|name| Some((name.clone(), day.page_at(&name, view.at, since)?)))
+        .collect();
+    let most = ui.available_height() * 0.6;
+    if !pages.is_empty() {
+        // As tall as what it held the frame before, up to a part of the
+        // side: a panel takes the room it is given, not what it needs.
+        let tall = view.texts_height.clamp(20.0, most);
+        let shown = egui::Panel::bottom("screen texts")
+            .resizable(false)
+            .show_separator_line(true)
+            .exact_size(tall + 8.0)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("screen texts")
+                    .max_height(tall)
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        for (i, (name, page)) in pages.iter().enumerate() {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            let title = format!("Text on {}", open.prefs.label(name));
+                            egui::CollapsingHeader::new(title)
+                                .id_salt(("text on", name))
+                                .default_open(view.alone.is_some())
+                                .show(ui, |ui| {
+                                    for line in &page.lines {
+                                        let mut text =
+                                            egui::RichText::new(printable(&line.text)).small();
+                                        if has(&line.text, &words) {
+                                            text = text.color(ACCENT);
+                                        }
+                                        ui.add(egui::Label::new(text).wrap());
+                                    }
+                                });
+                        }
+                        // What it holds, whatever is seen of it.
+                        ui.min_rect().height()
+                    })
+                    .inner
+            });
+        let needed = shown.inner;
+        if (needed - view.texts_height).abs() > 1.0 {
+            view.texts_height = needed;
+            ui.ctx().request_repaint();
+        }
+    }
     // Scrolled by hand: the time follows the text, and not the other way.
-    let over = ui.rect_contains_pointer(ui.max_rect());
+    let said_area = ui.available_rect_before_wrap();
+    let over = ui.rect_contains_pointer(said_area);
     let by_hand = over
         && ui.input(|i| {
             i.events
@@ -764,7 +971,7 @@ fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
                 || (i.pointer.primary_down()
                     && i.pointer
                         .press_origin()
-                        .is_some_and(|p| p.x > ui.max_rect().right() - 14.0))
+                        .is_some_and(|p| p.x > said_area.right() - 14.0))
         });
     let mut rows: Vec<(Rect, u64)> = Vec::new();
     let output = egui::ScrollArea::vertical()
@@ -802,33 +1009,6 @@ fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
             }
             if !any {
                 ui.weak("Nothing said");
-            }
-            // The screen shown alone, or each of those together.
-            let names: Vec<String> = match &view.alone {
-                Some(name) => vec![name.clone()],
-                None => placed(day, &view.scene, view.at)
-                    .into_iter()
-                    .map(|p| p.name)
-                    .collect(),
-            };
-            let since = view.scene.start.saturating_sub(SINCE);
-            for name in names {
-                let Some(page) = day.page_at(&name, view.at, since) else {
-                    continue;
-                };
-                ui.separator();
-                egui::CollapsingHeader::new(format!("Text on {name}"))
-                    .id_salt(("text on", &name))
-                    .default_open(view.alone.is_some())
-                    .show(ui, |ui| {
-                        for line in &page.lines {
-                            let mut text = egui::RichText::new(printable(&line.text)).small();
-                            if has(&line.text, &words) {
-                                text = text.color(ACCENT);
-                            }
-                            ui.add(egui::Label::new(text).wrap());
-                        }
-                    });
             }
         });
     // The line in the middle of what is seen; the last one, past them.

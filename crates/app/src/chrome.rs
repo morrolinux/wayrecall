@@ -254,3 +254,38 @@ pub fn screen(p: &Painter, r: Rect, c: Color32) {
         stroke,
     );
 }
+
+/// A speaker, with the sound coming out.
+pub fn speaker(p: &Painter, r: Rect, c: Color32) {
+    let w = r.width();
+    let mid = r.center().y;
+    let left = r.left() + w * 0.05;
+    let back = Rect::from_min_max(
+        pos2(left, mid - w * 0.14),
+        pos2(left + w * 0.21, mid + w * 0.14),
+    );
+    p.rect_filled(back, 0.0, c);
+    let cone = vec![
+        pos2(left + w * 0.2, mid - w * 0.14),
+        pos2(left + w * 0.45, mid - w * 0.38),
+        pos2(left + w * 0.45, mid + w * 0.38),
+        pos2(left + w * 0.2, mid + w * 0.14),
+    ];
+    p.add(Shape::convex_polygon(cone, c, Stroke::NONE));
+    let stroke = Stroke::new(1.2, c);
+    let center = pos2(left + w * 0.42, mid);
+    for radius in [w * 0.28, w * 0.48] {
+        let arc: Vec<_> = (0..=8)
+            .map(|i| {
+                let a = -0.9 + 1.8 * i as f32 / 8.0;
+                center + vec2(a.cos(), a.sin()) * radius
+            })
+            .collect();
+        p.add(Shape::line(arc, stroke));
+    }
+}
+
+/// A line across, for what is off.
+pub fn struck(p: &Painter, r: Rect, c: Color32) {
+    p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.5, c));
+}

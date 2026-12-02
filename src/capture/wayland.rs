@@ -71,9 +71,19 @@ pub struct OutputInfo {
     /// Width, height and refresh rate.
     mode: (i32, i32, i32),
     transform: Transform,
+    /// The monitor, as the compositor tells it.
+    make: String,
+    model: String,
+    description: String,
 }
 
 impl OutputInfo {
+    /// What the monitor is called, if the compositor says: its maker and
+    /// model, or the compositor's own name for it ("Built-in display").
+    pub fn monitor(&self) -> Option<String> {
+        monitor(&self.make, &self.model, &self.description, &self.name)
+    }
+
     /// Width and height of its upright pictures.
     pub fn pixels(&self) -> [u32; 2] {
         let (w, h, _) = self.mode;
@@ -95,6 +105,9 @@ struct Output {
     logical_size: (i32, i32),
     mode: (i32, i32, i32),
     transform: Transform,
+    make: String,
+    model: String,
+    description: String,
 }
 
 impl Output {
@@ -240,6 +253,9 @@ fn output_infos(state: &State) -> Vec<OutputInfo> {
             logical_size: o.logical_size,
             mode: o.mode,
             transform: o.transform,
+            make: o.make.clone(),
+            model: o.model.clone(),
+            description: o.description.clone(),
         })
         .collect()
 }
@@ -566,6 +582,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         logical_size: (0, 0),
                         mode: (0, 0, 0),
                         transform: Transform::Normal,
+                        make: String::new(),
+                        model: String::new(),
+                        description: String::new(),
                     }),
                     "zxdg_output_manager_v1" => {
                         state.xdg_manager = Some(registry.bind(name, version.min(3), qh, ()))
@@ -617,7 +636,17 @@ impl Dispatch<wl_output::WlOutput, u32> for State {
         };
         match event {
             wl_output::Event::Name { name } => output.name = Some(name),
-            wl_output::Event::Geometry { transform: t, .. } => output.transform = transform(t),
+            wl_output::Event::Geometry {
+                transform: t,
+                make,
+                model,
+                ..
+            } => {
+                output.transform = transform(t);
+                output.make = make;
+                output.model = model;
+            }
+            wl_output::Event::Description { description } => output.description = description,
             wl_output::Event::Mode {
                 flags: WEnum::Value(flags),
                 width,
@@ -745,3 +774,69 @@ delegate_noop!(State: ignore ZwlrScreencopyManagerV1);
 delegate_noop!(State: ignore ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(State: ignore ExtImageCaptureSourceV1);
 delegate_noop!(State: ignore ExtImageCopyCaptureManagerV1);
+
+/// A monitor's name for people: the compositor's own, when it has one, or
+/// else its maker and model. Most compositors describe a monitor by its
+/// maker, model and serial number, which says too much: then the model
+/// alone, after the maker's first word if that is a name.
+fn monitor(make: &str, model: &str, description: &str, connector: &str) -> Option<String> {
+    let known = |s: &str| !s.is_empty() && !s.eq_ignore_ascii_case("unknown");
+    let (make, model) = (make.trim(), model.trim());
+    let description = description.trim();
+    let description = description
+        .strip_suffix(&format!("({connector})"))
+        .unwrap_or(description)
+        .trim();
+    let named = known(description) && description != connector;
+    let name = if named && (!known(model) || !description.contains(model)) {
+        description.to_owned()
+    } else if known(model) {
+        let maker = make.split_whitespace().next().unwrap_or("");
+        let model_first = model.split_whitespace().next().unwrap_or("");
+        let plain =
+            known(maker) && !maker.starts_with("PNP(") && !maker.eq_ignore_ascii_case(model_first);
+        match plain {
+            true => format!("{maker} {model}"),
+            false => model.to_owned(),
+        }
+    } else {
+        return None;
+    };
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(48)
+        .collect();
+    Some(name.trim().to_owned()).filter(|n| !n.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::monitor;
+
+    #[test]
+    fn monitors_are_named_by_model() {
+        let niri = "Samsung Electric Company LS24AG32x H9JX300140   (DP-1)";
+        assert_eq!(
+            monitor("Samsung Electric Company", "LS24AG32x", niri, "DP-1").as_deref(),
+            Some("Samsung LS24AG32x")
+        );
+        assert_eq!(
+            monitor(
+                "PNP(GEE)",
+                "GEEKOM",
+                "PNP(GEE) GEEKOM J257M96B00FL (DP-4)",
+                "DP-4"
+            )
+            .as_deref(),
+            Some("GEEKOM")
+        );
+        // The compositor's own name wins.
+        assert_eq!(
+            monitor("BOE", "0x0a1b", "Built-in display", "eDP-1").as_deref(),
+            Some("Built-in display")
+        );
+        assert_eq!(monitor("Unknown", "Unknown", "", "HEADLESS-1"), None);
+        assert_eq!(monitor("", "", "DP-2", "DP-2"), None);
+    }
+}
