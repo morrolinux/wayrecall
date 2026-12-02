@@ -4,6 +4,7 @@ mod composite;
 mod home;
 mod player;
 mod prefs;
+mod save;
 mod scene;
 mod times;
 mod ui;

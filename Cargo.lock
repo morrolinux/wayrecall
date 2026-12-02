@@ -5293,6 +5293,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
+ "ashpd",
  "clap",
  "cpal",
  "eframe",
@@ -5303,6 +5304,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "tokio",
  "wayrecall-audio",
  "wayrecall-core",
  "wayrecall-index",

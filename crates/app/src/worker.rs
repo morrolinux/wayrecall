@@ -58,6 +58,11 @@ pub enum Ask {
     Params(Params),
     Search(u64, String, Filter),
     Image(Key, Found),
+    /// The whole picture, to the clipboard.
+    Copy(Found),
+    /// The picture as it was recorded, to a file chosen by the user, with
+    /// this name suggested.
+    Save(Found, String),
     Sound(u64, Found),
     Refresh,
 }
@@ -67,6 +72,9 @@ pub enum Answer {
     Refused(String),
     Day(Date, Arc<Day>, Vec<Scene>),
     Image(Key, Option<egui::ColorImage>),
+    Copied(egui::ColorImage),
+    /// Saved, or not: what to say.
+    Saved(String),
     /// A piece of sound at 48 kHz.
     Sound(u64, Vec<f32>),
     Results(u64, Result<Vec<(Date, SceneHit)>, String>),
@@ -130,13 +138,13 @@ impl Drop for Worker {
 }
 
 #[derive(Clone)]
-struct Out {
+pub struct Out {
     tx: mpsc::Sender<Answer>,
     ctx: egui::Context,
 }
 
 impl Out {
-    fn send(&self, answer: Answer) {
+    pub fn send(&self, answer: Answer) {
         let _ = self.tx.send(answer);
         self.ctx.request_repaint();
     }
@@ -269,6 +277,18 @@ fn work(
                 }
                 out.send(Answer::Image(key, image.ok()));
             }
+            Ask::Copy(found) => match catalog.reader().read(&found) {
+                Ok(record) => match decode(&record.data, MAX_SIDE) {
+                    Ok(image) => out.send(Answer::Copied(image)),
+                    Err(e) => out.send(Answer::Trouble(format!("copy: {e:#}"))),
+                },
+                Err(e) => out.send(Answer::Trouble(format!("copy: {e:#}"))),
+            },
+            Ask::Save(found, name) => match catalog.reader().read(&found) {
+                // The dialog waits for the user: not here.
+                Ok(record) => crate::save::ask(record.data, name, out.clone()),
+                Err(e) => out.send(Answer::Trouble(format!("save: {e:#}"))),
+            },
             Ask::Sound(at, found) => {
                 let sound = catalog
                     .reader()
@@ -378,10 +398,13 @@ fn searching(mut search: Search, since: u64, out: Out) -> mpsc::Sender<Query> {
 /// Verified before it is decoded, and decoded within limits.
 fn picture(reader: &Reader, found: &Found, key: &Key) -> Result<egui::ColorImage> {
     let record = reader.read(found)?;
-    let mut decoder = image::ImageReader::with_format(
-        std::io::Cursor::new(record.data.as_slice()),
-        image::ImageFormat::Jpeg,
-    );
+    decode(&record.data, key.size.limit())
+}
+
+/// No side longer than the limit.
+fn decode(data: &[u8], limit: u32) -> Result<egui::ColorImage> {
+    let mut decoder =
+        image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Jpeg);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
@@ -390,7 +413,6 @@ fn picture(reader: &Reader, found: &Found, key: &Key) -> Result<egui::ColorImage
     let mut rgb = decoder.decode()?.into_rgb8();
     let side = rgb.width().max(rgb.height());
     ensure!(side > 0, "empty picture");
-    let limit = key.size.limit();
     if side > limit {
         let scaled = |n: u32| (n * limit / side).max(1);
         rgb = image::imageops::thumbnail(&rgb, scaled(rgb.width()), scaled(rgb.height()));

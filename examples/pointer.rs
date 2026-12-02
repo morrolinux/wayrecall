@@ -30,6 +30,8 @@ delegate_noop!(State: ignore ZwlrVirtualPointerManagerV1);
 delegate_noop!(State: ignore ZwlrVirtualPointerV1);
 
 const LEFT: u32 = 0x110;
+const RIGHT: u32 = 0x111;
+const MIDDLE: u32 = 0x112;
 
 fn main() -> anyhow::Result<()> {
     let size: Vec<u32> = std::env::args().skip(1).flat_map(|a| a.parse()).collect();
@@ -40,8 +42,8 @@ fn main() -> anyhow::Result<()> {
     let pointer = manager.create_virtual_pointer(None, &handle, ());
     let started = Instant::now();
     let now = || started.elapsed().as_millis() as u32;
-    let button = |state| {
-        pointer.button(now(), LEFT, state);
+    let button = |code, state| {
+        pointer.button(now(), code, state);
         pointer.frame();
     };
     let to = |x: u32, y: u32| {
@@ -60,19 +62,25 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or(0)
         };
         let place = (number(1).max(0) as u32, number(2).max(0) as u32);
+        // `click`, `down` and `up` take `right` or `middle`; the left one otherwise.
+        let code = match words.get(1).copied() {
+            Some("right") => RIGHT,
+            Some("middle") => MIDDLE,
+            _ => LEFT,
+        };
         match words.first().copied() {
             Some("move") => {
                 at = place;
                 to(at.0, at.1);
             }
             Some("click") => {
-                button(wl_pointer::ButtonState::Pressed);
+                button(code, wl_pointer::ButtonState::Pressed);
                 queue.roundtrip(&mut State)?;
                 std::thread::sleep(Duration::from_millis(60));
-                button(wl_pointer::ButtonState::Released);
+                button(code, wl_pointer::ButtonState::Released);
             }
-            Some("down") => button(wl_pointer::ButtonState::Pressed),
-            Some("up") => button(wl_pointer::ButtonState::Released),
+            Some("down") => button(code, wl_pointer::ButtonState::Pressed),
+            Some("up") => button(code, wl_pointer::ButtonState::Released),
             Some("drag") => {
                 let lerp = |a: u32, b: u32, i: u32| (a * (20 - i) + b * i) / 20;
                 for i in 1..=20 {

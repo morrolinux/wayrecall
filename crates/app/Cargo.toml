@@ -7,6 +7,8 @@ description = "Looks through what was recorded. Captures nothing."
 
 [dependencies]
 anyhow = "1"
+# Where to save a picture: asked through the portal, as the recorder does.
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "file_chooser"] }
 clap = { version = "4", features = ["derive"] }
 cpal = "0.18"
 # The emoji fonts give the icons.
@@ -17,6 +19,7 @@ jiff = "0.2"
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt"] }
 wayrecall-audio = { path = "../audio" }
 wayrecall-core = { path = "../core" }
 wayrecall-index = { path = "../index" }

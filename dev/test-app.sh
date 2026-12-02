@@ -21,6 +21,12 @@ from PIL import Image, ImageChops
 a,b=(Image.open(p).convert("L") for p in sys.argv[1:3])
 d=ImageChops.difference(a,b).point(lambda v: 255*(v>24)); print("%.3f"%(sum(1 for v in d.getdata() if v)/(d.width*d.height)))' "$shots/$1.png" "$shots/$2.png"; }
 over() { awk -v x="$(differ "$1" "$2")" -v y="$3" 'BEGIN {exit !(x>y)}'; }
+# Whether a part of two pictures differs: X0 Y0 X1 Y1.
+part() { python3 -I -c 'import sys
+from PIL import Image, ImageChops
+box=tuple(int(v) for v in sys.argv[3:7])
+a,b=(Image.open(p).convert("L").crop(box) for p in sys.argv[1:3])
+sys.exit(ImageChops.difference(a,b).getbbox() is None)' "$shots/$1.png" "$shots/$2.png" "$3" "$4" "$5" "$6"; }
 mkfifo "$work/mouse"; "$bin/examples/pointer" 1600 1000 <"$work/mouse" & exec 9>"$work/mouse"
 at() { echo "move $1 $2" >&9; sleep .4; }
 click() { at "$1" "$2"; echo click >&9; sleep "${3:-1.5}"; }
@@ -51,6 +57,13 @@ click 1570 900 4; shot 06-oldest; over 05-scrolled 06-oldest 0.02; check $? "the
 ctrl f; typed "fattura marco"; sleep 6; shot 06b-none; ctrl a; typed "margine marco"; sleep 6; shot 07-found; over 06b-none 07-found 0.004; check $? "only where both are in one scene"
  over 06-oldest 07-found 0.02; check $? "seen and said together"
 click 150 160 5; shot 08-result; over 07-found 08-result 0.1; check $? "a result opens its scene"
+at 400 400; echo "wheel -8" >&9; sleep 2; shot 08b-zoomed; over 08-result 08b-zoomed 0.1; check $? "the wheel magnifies a screen"
+echo "down middle" >&9; echo "drag 600 500" >&9; sleep .6; echo "up middle" >&9; sleep 1; shot 08c-moved; over 08b-zoomed 08c-moved 0.05; check $? "the middle button moves it"
+echo "wheel 40" >&9; sleep 2; shot 08d-back; over 08-result 08d-back 0.01; [ $? = 1 ]; check $? "magnified no more: as at first"
+at 400 400; echo "click right" >&9; sleep 1; at 440 415; echo click >&9; sleep 3; wl-paste --list-types | grep -q image/png; check $? "the picture is copied"
+at 1450 400; sleep 1; shot 08e-text; echo "wheel 25" >&9; sleep 3; shot 08f-text; part 08e-text 08f-text 0 820 90 850; check $? "scrolling the text moves the time"
+sleep 3; shot 08g-text; part 08f-text 08g-text 1300 40 1600 800; [ $? = 1 ]; check $? "and the text stays where it was put"
+at 400 400
 key Escape; sleep 2; shot 09-scene; key Escape; sleep 1; shot 10-back; over 09-scene 10-back 0.05; check $? "Escape: all screens, then back"
 click 150 160 4; key Escape; sleep 2; shot 11-scene; drag 436 560 600 560; shot 11b-resized; over 11-scene 11b-resized 0.02; check $? "an edge can be dragged"
 key Escape; sleep 1; ctrl f; ctrl a; key BackSpace; sleep 2; click 420 160 5; shot 12-scene; over 10-back 12-scene 0.05; check $? "a card opens its scene"

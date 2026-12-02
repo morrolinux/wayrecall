@@ -27,6 +27,8 @@ fn kept(size: Size) -> usize {
 }
 
 const TROUBLES: usize = 3;
+/// How long what was just done is said.
+const NOTICE: Duration = Duration::from_secs(6);
 /// The next search: zero is none.
 static SEARCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -199,6 +201,8 @@ pub struct Open {
     pub indexing: bool,
     /// Scroll to this day.
     pub jump: Option<Date>,
+    /// What was just done, and when.
+    notice: Option<(String, Instant)>,
     troubles: VecDeque<String>,
 }
 
@@ -266,6 +270,11 @@ impl Open {
                     self.days.insert(date, Loaded { day, scenes });
                 }
                 Answer::Image(key, image) => self.pictures.put(ctx, key, image),
+                Answer::Copied(image) => {
+                    ctx.copy_image(image);
+                    self.notice = Some(("Copied".to_owned(), Instant::now()));
+                }
+                Answer::Saved(said) => self.notice = Some((said, Instant::now())),
                 Answer::Sound(id, samples) => self.player.add(id, samples),
                 Answer::Results(id, results) if id == self.search.id => {
                     self.search.waiting = false;
@@ -382,6 +391,7 @@ impl App {
                     tuning: false,
                     indexing: true,
                     jump: None,
+                    notice: None,
                     troubles: VecDeque::new(),
                 }));
             }
@@ -517,6 +527,12 @@ fn bar(open: &mut Open, ui: &mut Ui) -> bool {
         }
         for trouble in &open.troubles {
             ui.colored_label(ui.visuals().warn_fg_color, trouble);
+        }
+        if let Some((said, when)) = &open.notice {
+            if when.elapsed() < NOTICE {
+                ui.weak(said);
+                ui.ctx().request_repaint_after(NOTICE);
+            }
         }
         ui.add_space(4.0);
     });

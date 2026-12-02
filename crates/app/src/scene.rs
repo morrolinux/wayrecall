@@ -14,7 +14,85 @@ use crate::composite::{in_a_row, Edge, Layout, Placed};
 use crate::home::{color, SINCE};
 use crate::times;
 use crate::ui::{self, Open, SearchState, ACCENT};
-use crate::worker::Size;
+use crate::worker::{Ask, Size};
+
+/// Longest magnification.
+const MOST: f32 = 16.0;
+
+/// One screen, larger than it fits: its middle, from the middle of the frame.
+struct Zoom {
+    of: String,
+    scale: f32,
+    pan: egui::Vec2,
+}
+
+impl Zoom {
+    fn new(of: &str) -> Self {
+        Self {
+            of: of.to_owned(),
+            scale: 1.0,
+            pan: egui::Vec2::ZERO,
+        }
+    }
+
+    /// The picture, wherever it is.
+    fn rect(&self, fitted: Rect) -> Rect {
+        Rect::from_center_size(fitted.center() + self.pan, fitted.size() * self.scale)
+    }
+
+    /// What is under the pointer stays there.
+    fn by(&mut self, factor: f32, pointer: egui::Pos2, fitted: Rect) {
+        let before = self.scale;
+        self.scale = (before * factor).clamp(1.0, MOST);
+        let p = pointer - fitted.center();
+        self.pan = p + (self.pan - p) * (self.scale / before);
+    }
+
+    /// No farther than the edges; all of it, as at first, when not magnified.
+    fn keep(&mut self, frame: Rect, fitted: Rect) {
+        if self.scale <= 1.0 {
+            self.scale = 1.0;
+            self.pan = egui::Vec2::ZERO;
+            return;
+        }
+        let room = ((fitted.size() * self.scale - frame.size()) / 2.0).max(egui::Vec2::ZERO);
+        self.pan = self.pan.clamp(-room, room);
+    }
+
+    /// The wheel magnifies; with Ctrl it moves up and down, with Shift
+    /// sideways. Fingers apart or together magnify too.
+    fn wheel(&mut self, ui: &Ui, frame: Rect, fitted: Rect) {
+        let pointer = ui
+            .input(|i| i.pointer.hover_pos())
+            .unwrap_or(frame.center());
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                    ..
+                } => {
+                    let step = match unit {
+                        egui::MouseWheelUnit::Point => 1.0,
+                        egui::MouseWheelUnit::Line => 40.0,
+                        egui::MouseWheelUnit::Page => frame.height(),
+                    };
+                    let d = delta * step;
+                    if modifiers.ctrl || modifiers.command {
+                        self.pan.y += d.y;
+                    } else if modifiers.shift {
+                        self.pan.x += if d.x != 0.0 { d.x } else { d.y };
+                    } else {
+                        self.by((d.y * 0.0025).exp(), pointer, fitted);
+                    }
+                }
+                egui::Event::Zoom(factor) => self.by(factor, pointer, fitted),
+                _ => {}
+            }
+        }
+    }
+}
 
 const LANE: f32 = 20.0;
 const LANE_NAME: f32 = 92.0;
@@ -29,6 +107,8 @@ pub struct View {
     at: u64,
     /// The screen shown alone.
     alone: Option<String>,
+    /// How it is magnified.
+    zoom: Option<Zoom>,
     layouts: HashMap<Vec<String>, Layout>,
     problem: Option<String>,
     followed: u64,
@@ -45,6 +125,7 @@ impl View {
             scene,
             at,
             alone,
+            zoom: None,
             layouts: HashMap::new(),
             problem: None,
             followed: 0,
@@ -202,14 +283,34 @@ fn fetch(open: &mut Open, view: &View, day: &Day) {
 fn screens(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) -> bool {
     let area = ui.available_rect_before_wrap();
     if let Some(name) = view.alone.clone() {
-        let response = ui.allocate_rect(area, Sense::click());
+        let response = ui.allocate_rect(area, Sense::click_and_drag());
+        let mut zoom = view
+            .zoom
+            .take()
+            .filter(|z| z.of == name)
+            .unwrap_or_else(|| Zoom::new(&name));
+        let size = pixels(day, &name, view.at).unwrap_or(vec2(16.0, 9.0));
+        let fitted = ui::fit(size, area);
+        if response.hovered() {
+            zoom.wheel(ui, area, fitted);
+        }
+        if response.dragged_by(egui::PointerButton::Middle) {
+            zoom.pan += response.drag_delta();
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
+        zoom.keep(area, fitted);
         let painter = ui.painter_at(area);
-        screen(open, view, day, &painter, area, &name, true);
+        painter.rect_filled(area, 2.0, Color32::from_gray(22));
+        screen(open, view, day, &painter, zoom.rect(fitted), &name, true);
+        view.zoom = Some(zoom);
+        menu(open, view, day, &response, &name);
         if response.clicked() {
             view.alone = None;
         }
         return true;
     }
+    // Each time shown alone, as at first.
+    view.zoom = None;
     let placed = placed(day, &view.scene, view.at);
     if placed.is_empty() {
         ui.centered_and_justified(|ui| ui.weak("Only sound"));
@@ -234,6 +335,7 @@ fn screens(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) -> bool {
         if response.hovered() {
             painter.rect_stroke(rect, 2.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
         }
+        menu(open, view, day, &response, &s.name);
         if response.clicked() {
             clicked = Some(s.name.clone());
         }
@@ -274,6 +376,42 @@ fn screens(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) -> bool {
         view.alone = clicked;
     }
     true
+}
+
+/// On a right click: the picture of the screen at this moment, to the
+/// clipboard or a file.
+fn menu(open: &Open, view: &View, day: &Day, response: &egui::Response, name: &str) {
+    response.context_menu(|ui| {
+        let Some(shot) = shot(day, &view.scene, name, view.at) else {
+            ui.weak("No picture of this moment");
+            return;
+        };
+        if ui.button("Copy picture").clicked() {
+            open.worker.ask(Ask::Copy(shot.found.clone()));
+            ui.close();
+        }
+        if ui.button("Save picture as…").clicked() {
+            let file = file_name(name, shot.unix_ms);
+            open.worker.ask(Ask::Save(shot.found.clone(), file));
+            ui.close();
+        }
+    });
+}
+
+/// The screen and when, as a file can be called.
+fn file_name(screen: &str, unix_ms: u64) -> String {
+    let screen: String = screen
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let when = times::local(unix_ms).strftime("%Y-%m-%d %H.%M.%S");
+    format!("{screen} {when}.jpg")
 }
 
 /// The screens, where they were.
