@@ -7,10 +7,10 @@ description = "Encrypted full-text index, rebuilt from the archive"
 
 [dependencies]
 anyhow = "1"
-rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher", "cache"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache"] }
 wayrecall-core = { path = "../core" }
 zeroize = "1"
 
 [dev-dependencies]
-rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }
 tempfile = "3"

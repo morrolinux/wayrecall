@@ -1,0 +1,7 @@
+# Release builds: see dev/release/build.sh.
+#   podman build -t wayrecall-release dev/release
+#   IMAGE=wayrecall-release dev/run dev/release/build.sh
+FROM docker.io/library/ubuntu:24.04
+COPY deps.sh /tmp/deps.sh
+RUN bash /tmp/deps.sh && rm /tmp/deps.sh
+ENV PATH=/root/.cargo/bin:$PATH

@@ -12,7 +12,17 @@ The encryption has had no external review. Design and threat model: `DESIGN.md`.
 | `wlr` | wlr-screencopy-unstable-v1 | none |
 | `portal` | xdg-desktop-portal ScreenCast + PipeWire | dialog, then a restore token where supported |
 
-`auto` picks the first one available, in that order. No external program is run; the libraries needed are `libpipewire-0.3`, OpenSSL 3 (`libcrypto`), `libstdc++` and glibc 2.39 or later.
+`auto` picks the first one available, in that order. No external program is run; the libraries needed are `libpipewire-0.3` and glibc 2.39 or later.
+
+## Install
+
+Releases have a tarball for x86_64 that runs on any distribution with glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40 and later, Arch):
+
+```
+tar xf wayrecall-*-linux-x86_64.tar.gz && wayrecall-*-linux-x86_64/install.sh
+```
+
+It puts both programs in `~/.local/bin` and the app in the menu; run it again to update. To build one: `podman build -t wayrecall-release dev/release && IMAGE=wayrecall-release dev/run dev/release/build.sh`.
 
 ## Use
 

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Wayrecall
+Comment=Look through what was recorded
+Exec=wayrecall-app
+Terminal=false
+Categories=Utility;
+StartupWMClass=io.github.morrolinux.wayrecall.app
