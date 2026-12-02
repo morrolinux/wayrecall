@@ -342,10 +342,18 @@ pub struct App {
     open: Option<Box<Open>>,
     /// Told apart from the summary of the same name: kept while locked.
     params: Params,
+    archive: std::path::PathBuf,
+    /// Open also while locked: they are not encrypted.
+    settings: Option<crate::settings::Panel>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, store: Store, lock_after: Duration) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        store: Store,
+        archive: std::path::PathBuf,
+        lock_after: Duration,
+    ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         Self {
             store,
@@ -356,6 +364,23 @@ impl App {
             unlocking: false,
             open: None,
             params: Params::default(),
+            archive,
+            settings: None,
+        }
+    }
+
+    fn settings_button(&mut self, ui: &mut Ui) {
+        let on = self.settings.is_some();
+        let clicked =
+            crate::chrome::icon_button(ui, "Settings", on, crate::settings::gear).clicked();
+        if clicked && !on {
+            let (store, archive) = (self.store.clone(), self.archive.clone());
+            self.settings = Some(crate::settings::Panel::new(
+                ui.ctx(),
+                store,
+                archive,
+                Vec::new(),
+            ));
         }
     }
 
@@ -425,6 +450,13 @@ impl App {
                 crate::chrome::window_buttons(&mut right);
                 ui.add_space(4.0);
             });
+        egui::Panel::bottom("below")
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| self.settings_button(ui));
+                ui.add_space(6.0);
+            });
         egui::CentralPanel::default().show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.35);
@@ -484,6 +516,11 @@ impl eframe::App for App {
             self.lock(&ctx);
         }
         self.shown(ui);
+        if let Some(panel) = &mut self.settings {
+            if !panel.show(&ctx) {
+                self.settings = None;
+            }
+        }
         crate::chrome::edges(ui);
     }
 }
@@ -496,7 +533,13 @@ impl App {
             return;
         };
         ctx.request_repaint_after(Duration::from_secs(5));
-        if bar(open, ui) {
+        let pressed = bar(open, ui, self.settings.is_some());
+        if pressed.settings && self.settings.is_none() {
+            let (store, archive) = (self.store.clone(), self.archive.clone());
+            let seen = open.screens();
+            self.settings = Some(crate::settings::Panel::new(&ctx, store, archive, seen));
+        }
+        if pressed.lock {
             self.lock(&ctx);
             return;
         }
@@ -509,9 +552,16 @@ impl App {
     }
 }
 
-/// Search and filters. Whether to lock.
-fn bar(open: &mut Open, ui: &mut Ui) -> bool {
+/// What was pressed in the bar.
+struct Pressed {
+    lock: bool,
+    settings: bool,
+}
+
+/// Search and filters.
+fn bar(open: &mut Open, ui: &mut Ui, settings: bool) -> Pressed {
     let mut lock = false;
+    let mut gear = false;
     egui::Panel::top("bar").show(ui, |ui| {
         ui.add_space(6.0);
         let row = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 26.0));
@@ -531,6 +581,8 @@ fn bar(open: &mut Open, ui: &mut Ui) -> bool {
         right.add_space(10.0);
         lock =
             crate::chrome::icon_button(&mut right, "Lock", false, crate::chrome::padlock).clicked();
+        gear = crate::chrome::icon_button(&mut right, "Settings", settings, crate::settings::gear)
+            .clicked();
         if icon(&mut right, "🔄", "Look for what is new").clicked() {
             open.refresh();
         }
@@ -572,7 +624,10 @@ fn bar(open: &mut Open, ui: &mut Ui) -> bool {
         }
         ui.add_space(4.0);
     });
-    lock
+    Pressed {
+        lock,
+        settings: gear,
+    }
 }
 
 /// A button with only an icon.

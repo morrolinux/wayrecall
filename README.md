@@ -61,6 +61,8 @@ install -D target/release/wayrecall ~/.local/bin/wayrecall   # not from the buil
 wayrecall service start | stop | status | remove
 ```
 
+How it records is in the archive's settings, read at every start: `wayrecall settings` shows them, and changes them with `--interval SECONDS`, `--ocr on|off`, `--quality 1-100`, `--audio mic,system|none`, `--transcription on|off`, `--slot` and `--screens`. Options given to `service install` change them as well; options given to `run` hold for that run only. wayrecall-app changes them too, from its gear, also while locked: the file is not encrypted.
+
 Stopping the sharing from the desktop's panel, or declining the dialog, stops the service until `service start` or the next login; a crash restarts it. If it ends on an error a desktop notification says so. It has no network access and its memory is kept out of swap. Installing also adds a desktop file, so that the portal knows wayrecall by name and its consent holds from any terminal.
 
 Reading commands ask for the passphrase (`--recovery` for the recovery key). What is being recorded can be read once its time slot (5 minutes; `wayrecall settings --slot 1|2|5|10`) is over or recording stops. Nothing can be kept longer than text.

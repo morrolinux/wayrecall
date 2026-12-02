@@ -7,6 +7,7 @@ mod player;
 mod prefs;
 mod save;
 mod scene;
+mod settings;
 mod times;
 mod ui;
 mod worker;
@@ -54,7 +55,8 @@ fn main() -> Result<()> {
             maximum: Some(0),
         },
     );
-    let store = Store::open(&archive(cli.archive)?).context("create one with `wayrecall init`")?;
+    let archive = archive(cli.archive)?;
+    let store = Store::open(&archive).context("create one with `wayrecall init`")?;
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
@@ -68,7 +70,7 @@ fn main() -> Result<()> {
     eframe::run_native(
         APP_ID,
         options,
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, store, lock_after)))),
+        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, store, archive, lock_after)))),
     )
     .map_err(|e| anyhow!("{e}"))
 }

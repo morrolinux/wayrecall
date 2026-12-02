@@ -39,14 +39,18 @@ arch=$work/arch; pass=$("$bin/examples/demo" "$arch"); [ -n "$pass" ]; check $? 
 "$bin/wayrecall-app" --archive "$work/none" >"$work/log" 2>&1; [ $? = 1 ] && grep -q 'wayrecall init' "$work/log"; check $? "no archive: says so"
 "$bin/wayrecall-app" --archive "$arch" --lock-after 1 >"$work/log" 2>&1 & p=$!; sleep 4
 swaymsg -t get_tree | grep -q '"app_id": "io.github.morrolinux.wayrecall.app"'; check $? "a window"
-shot 01-locked; typed "abacus abacus"; key Return; sleep 4; shot 02-refused; over 01-locked 02-refused 0.0005; check $? "a wrong passphrase is refused"
+shot 01-locked; click 22 978; shot 01a-settings; over 01-locked 01a-settings 0.005; check $? "settings open while locked"
+click 697 319; shot 01b-screens; click 816 319; shot 01d-keep; click 760 319; shot 01c-audio
+click 607 360; click 1059 678; at 800 900; shot 01e-closed; over 01-locked 01e-closed 0.002; [ $? = 1 ]; check $? "saved, and closed"
+jq -e '.audio == ["mic"] and .slot_minutes == 5' "$arch/settings.json" >/dev/null; check $? "as the settings say"
+typed "abacus abacus"; key Return; sleep 4; shot 02-refused; over 01-locked 02-refused 0.0005; check $? "a wrong passphrase is refused"
 printf '%s\n' "$pass" | wl-copy; sleep 1; ctrl v; shot 02b-pasted; key Return; sleep 10; shot 03-home; over 02-refused 03-home 0.03; check $? "unlocked with a pasted passphrase: cards"
-click 1348 20; shot 03b-menu; over 03-home 03b-menu 0.001; check $? "menu of the thumbnails"
+click 1312 20; shot 03b-menu; over 03-home 03b-menu 0.0005; check $? "menu of the thumbnails"
 prefs=$HOME/.config/wayrecall/app.json
-click 1347 48; click 1347 97; key Escape; at 1400 700; sleep 4; shot 03c-two; over 03-home 03c-two 0.02; check $? "two screens in the thumbnails"
+click 1311 48; click 1311 97; key Escape; at 1400 700; sleep 4; shot 03c-two; over 03-home 03c-two 0.02; check $? "two screens in the thumbnails"
 [ "$(jq -c .hidden "$prefs")" = '["DP-1","DP-3"]' ]; check $? "the choice is kept"
-click 1348 20; shot 03d; click 1347 72; click 1347 121; key Escape; at 1400 700; sleep 1; [ "$(jq '.hidden | length' "$prefs")" = 3 ]; check $? "the last screen stays ($(jq -c .hidden "$prefs"))"
-click 1348 20; click 1347 48; click 1347 72; click 1347 97; key Escape; at 1400 700; sleep 2; jq -c .hidden "$prefs"
+click 1312 20; shot 03d; click 1311 72; click 1311 121; key Escape; at 1400 700; sleep 1; [ "$(jq '.hidden | length' "$prefs")" = 3 ]; check $? "the last screen stays ($(jq -c .hidden "$prefs"))"
+click 1312 20; click 1311 48; click 1311 72; click 1311 97; key Escape; at 1400 700; sleep 2; jq -c .hidden "$prefs"
 at 380 130; sleep 2; shot 04-hover
 python3 -I -c 'import sys
 from PIL import Image
