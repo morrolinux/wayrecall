@@ -1,5 +1,6 @@
 //! Looks through what was recorded. Captures nothing, and has no network.
 
+mod chrome;
 mod composite;
 mod home;
 mod player;
@@ -58,7 +59,9 @@ fn main() -> Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
             .with_title("Wayrecall")
-            .with_inner_size([1280.0, 820.0]),
+            .with_inner_size([1280.0, 820.0])
+            // Its own frame, in the bar: the one drawn for it is plain.
+            .with_decorations(false),
         ..Default::default()
     };
     let lock_after = std::time::Duration::from_secs(cli.lock_after * 60);

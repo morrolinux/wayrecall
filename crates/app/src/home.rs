@@ -84,13 +84,18 @@ fn timeline(open: &mut Open, ui: &mut Ui) -> Option<Chosen> {
     }
     let columns = columns(ui.available_width() - 16.0);
     let heights: Vec<f32> = dates.iter().map(|d| height(open, *d, columns)).collect();
-    let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+    // The dates at the side are the scroll bar.
+    let mut area = egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
     if let Some(date) = open.jump.take() {
         let before = dates.iter().take_while(|d| **d > date).count();
         area = area.vertical_scroll_offset(heights[..before].iter().sum());
+    } else if let Some(y) = open.scroll_to.take() {
+        area = area.vertical_scroll_offset(y);
     }
     let mut chosen = None;
-    area.show_viewport(ui, |ui, viewport| {
+    let output = area.show_viewport(ui, |ui, viewport| {
         ui.set_height(heights.iter().sum());
         let origin = ui.min_rect().left_top();
         let mut y = 0.0;
@@ -143,7 +148,45 @@ fn timeline(open: &mut Open, ui: &mut Ui) -> Option<Chosen> {
             }
         }
     });
+    let mut start = 0.0;
+    open.rail = Rail {
+        starts: dates
+            .iter()
+            .zip(&heights)
+            .map(|(date, height)| {
+                let at = start;
+                start += height;
+                (*date, at)
+            })
+            .collect(),
+        total: start,
+        top: output.state.clamped_offset().y,
+        seen: output.inner_rect.height(),
+    };
     chosen
+}
+
+/// The days, one above the other, as the scroll bar shows them.
+#[derive(Default)]
+pub struct Rail {
+    /// Where each day begins.
+    starts: Vec<(Date, f32)>,
+    total: f32,
+    /// What is seen: from, and how much.
+    top: f32,
+    seen: f32,
+}
+
+impl Rail {
+    /// The day at this height.
+    fn date_at(&self, y: f32) -> Option<Date> {
+        self.starts
+            .iter()
+            .take_while(|(_, start)| *start <= y)
+            .last()
+            .or(self.starts.first())
+            .map(|(date, _)| *date)
+    }
 }
 
 fn results_grid(open: &mut Open, ui: &mut Ui, found: &[(Date, SceneHit)]) -> Option<Chosen> {
@@ -281,42 +324,58 @@ fn card(
     if hit.is_some() {
         title = format!("{}  {title}", times::local(scene.start).strftime("%-d %b"));
     }
-    if !scene.tracks.is_empty() {
-        title += "  voice";
-    }
     let below = rect.left_top() + vec2(8.0, PICTURE + 5.0);
-    painter.text(
+    let strong = ui.visuals().strong_text_color();
+    let written = painter.text(
         below,
         Align2::LEFT_TOP,
         title,
         FontId::proportional(13.0),
-        ui.visuals().strong_text_color(),
+        strong,
     );
+    // With voice.
+    if !scene.tracks.is_empty() {
+        let place = Rect::from_min_size(written.right_top() + vec2(8.0, 1.0), vec2(13.0, 13.0));
+        crate::chrome::microphone(&painter, place, strong);
+    }
     let font = FontId::proportional(12.0);
+    let line = below + vec2(0.0, 19.0);
+    // Where the words were found, and how often: drawn, then the quote.
+    let mut x = line.x;
+    if let Some(h) = hit {
+        let seen = h
+            .matches
+            .iter()
+            .filter(|m| scene.screens.contains(&m.source))
+            .count();
+        let heard = h.matches.len() - seen;
+        let icons: [(crate::chrome::Draw, usize); 2] = [
+            (crate::chrome::screen, seen),
+            (crate::chrome::microphone, heard),
+        ];
+        for (draw, n) in icons.into_iter().filter(|(_, n)| *n > 0) {
+            draw(
+                &painter,
+                Rect::from_min_size(pos2(x, line.y + 1.0), vec2(12.0, 12.0)),
+                strong,
+            );
+            let count = painter.text(
+                pos2(x + 15.0, line.y),
+                Align2::LEFT_TOP,
+                n.to_string(),
+                font.clone(),
+                strong,
+            );
+            x = count.right() + 9.0;
+        }
+    }
     let mut job = egui::text::LayoutJob {
-        wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 16.0),
+        wrap: egui::text::TextWrapping::truncate_at_width(rect.right() - 8.0 - x),
         ..Default::default()
     };
     match hit {
-        Some(h) => {
-            let seen = h
-                .matches
-                .iter()
-                .filter(|m| scene.screens.contains(&m.source))
-                .count();
-            let heard = h.matches.len() - seen;
+        Some(_) => {
             let plain = Color32::from_gray(200);
-            let mut counts = String::new();
-            for (glyph, n) in [("🖵", seen), ("🎤", heard)] {
-                if n > 0 {
-                    counts += &format!("{glyph} {n}  ");
-                }
-            }
-            job.append(
-                &counts,
-                0.0,
-                format(&font, ui.visuals().strong_text_color()),
-            );
             let words = crate::scene::terms(&open.search.words);
             let quote = quote.unwrap_or_default();
             let near = near_mark(&quote, &words);
@@ -332,7 +391,7 @@ fn card(
         ),
     }
     let galley = painter.layout_job(job);
-    painter.galley(below + vec2(0.0, 19.0), galley, Color32::GRAY);
+    painter.galley(pos2(x, line.y), galley, Color32::GRAY);
     if response.hovered() {
         painter.rect_stroke(
             rect,
@@ -426,41 +485,84 @@ pub fn color(track: &str) -> Color32 {
 }
 
 /// Days along the right side: clicking goes there.
+/// The dates, where they are among the cards: dragged or clicked, the cards
+/// follow, and the wheel moves them as well.
 fn scrubber(open: &mut Open, ui: &mut Ui) {
-    let (Some(newest), Some(oldest)) = (open.dates.first().copied(), open.dates.last().copied())
-    else {
+    let rail = &open.rail;
+    if rail.starts.is_empty() || rail.total <= 0.0 {
         return;
-    };
+    }
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-    let span = (newest - oldest).get_days().max(1) as f32;
     let inner = rect.shrink2(vec2(6.0, 14.0));
-    let y = |d: Date| inner.top() + (newest - d).get_days() as f32 / span * inner.height();
+    let room = (rail.total - rail.seen).max(1.0);
+    let y = |at: f32| inner.top() + (at / room).clamp(0.0, 1.0) * inner.height();
+    let at = |y: f32| ((y - inner.top()) / inner.height()).clamp(0.0, 1.0) * room;
     let painter = ui.painter_at(rect);
     let mut last_label = f32::MIN;
-    for date in &open.dates {
-        let at = y(*date);
+    for (date, start) in &rail.starts {
+        let here = y(*start);
         painter.hline(
             inner.right() - 10.0..=inner.right(),
-            at,
+            here,
             Stroke::new(1.5, Color32::from_gray(120)),
         );
-        if at - last_label >= 16.0 {
+        if here - last_label >= 16.0 {
             painter.text(
-                pos2(inner.right() - 14.0, at),
+                pos2(inner.right() - 14.0, here),
                 Align2::RIGHT_CENTER,
                 date.strftime("%-d %b").to_string(),
                 FontId::proportional(11.0),
                 ui.visuals().weak_text_color(),
             );
-            last_label = at;
+            last_label = here;
         }
     }
+    // Where the cards seen are.
+    let now = y(rail.top);
+    let handle = Rect::from_min_max(
+        pos2(inner.right() + 1.0, now - 2.0),
+        pos2(inner.right() + 5.0, now + 22.0),
+    );
+    painter.rect_filled(handle, 2.0, ACCENT);
+    painter.hline(
+        inner.right() - 10.0..=inner.right(),
+        now,
+        Stroke::new(2.0, ACCENT),
+    );
+
+    let pointer = response.hover_pos().or(response.interact_pointer_pos());
     if let Some(p) = response.interact_pointer_pos() {
-        open.jump = open
-            .dates
-            .iter()
-            .copied()
-            .min_by(|a, b| (y(*a) - p.y).abs().total_cmp(&(y(*b) - p.y).abs()));
+        open.scroll_to = Some(at(p.y));
+    } else if response.hovered() {
+        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+        if wheel != 0.0 {
+            open.scroll_to = Some((rail.top - wheel).clamp(0.0, room));
+        }
+    }
+    // The day there, larger, beside the pointer.
+    if let Some(date) = pointer.and_then(|p| rail.date_at(at(p.y))) {
+        let p = pointer.unwrap_or_default();
+        let galley = painter.layout_no_wrap(
+            times::title(date),
+            FontId::proportional(13.0),
+            Color32::BLACK,
+        );
+        let place = Rect::from_min_size(
+            pos2(
+                rect.left() - galley.size().x - 18.0,
+                p.y - galley.size().y / 2.0,
+            ),
+            galley.size(),
+        );
+        let bubble = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::unique("date bubble"),
+        ));
+        bubble.rect_filled(place.expand2(vec2(8.0, 4.0)), 4.0, ACCENT);
+        bubble.galley(place.min, galley, Color32::BLACK);
+    }
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 }
 

@@ -201,8 +201,14 @@ pub struct Open {
     pub indexing: bool,
     /// Scroll to this day.
     pub jump: Option<Date>,
+    /// Scroll to this height of all the days.
+    pub scroll_to: Option<f32>,
+    /// Where the days are, and what of them is seen.
+    pub rail: crate::home::Rail,
     /// What was just done, and when.
     notice: Option<(String, Instant)>,
+    /// The options of the search are open.
+    options: bool,
     troubles: VecDeque<String>,
 }
 
@@ -391,7 +397,10 @@ impl App {
                     tuning: false,
                     indexing: true,
                     jump: None,
+                    scroll_to: None,
+                    rail: Default::default(),
                     notice: None,
+                    options: false,
                     troubles: VecDeque::new(),
                 }));
             }
@@ -400,6 +409,22 @@ impl App {
     }
 
     fn locked(&mut self, ui: &mut Ui) {
+        egui::Panel::top("bar")
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                let row =
+                    Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 26.0));
+                crate::chrome::drag_area(ui, ui.max_rect());
+                ui.allocate_rect(row, egui::Sense::hover());
+                let mut right = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(row)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                );
+                crate::chrome::window_buttons(&mut right);
+                ui.add_space(4.0);
+            });
         egui::CentralPanel::default().show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.35);
@@ -458,6 +483,14 @@ impl eframe::App for App {
         if self.open.is_some() && self.used.elapsed() >= self.lock_after {
             self.lock(&ctx);
         }
+        self.shown(ui);
+        crate::chrome::edges(ui);
+    }
+}
+
+impl App {
+    fn shown(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
         let Some(open) = self.open.as_mut().filter(|_| !self.unlocking) else {
             self.locked(ui);
             return;
@@ -482,22 +515,22 @@ fn bar(open: &mut Open, ui: &mut Ui) -> bool {
     egui::Panel::top("bar").show(ui, |ui| {
         ui.add_space(6.0);
         let row = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 26.0));
+        crate::chrome::drag_area(ui, ui.max_rect());
         ui.allocate_rect(row, egui::Sense::hover());
         let part =
             |ui: &mut Ui, layout| ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
         let center = egui::Layout::left_to_right(egui::Align::Center);
 
         let mut left = part(ui, center);
-        if open.view.is_some() {
-            if icon(&mut left, "⬅", "Back to all scenes (Esc)").clicked() {
-                close(open);
-            }
-        } else {
-            filters(open, &mut left);
+        if open.view.is_some() && icon(&mut left, "⬅", "Back to all scenes (Esc)").clicked() {
+            close(open);
         }
 
         let mut right = part(ui, egui::Layout::right_to_left(egui::Align::Center));
-        lock = icon(&mut right, "🔒", "Lock").clicked();
+        crate::chrome::window_buttons(&mut right);
+        right.add_space(10.0);
+        lock =
+            crate::chrome::icon_button(&mut right, "Lock", false, crate::chrome::padlock).clicked();
         if icon(&mut right, "🔄", "Look for what is new").clicked() {
             open.refresh();
         }
@@ -520,7 +553,10 @@ fn bar(open: &mut Open, ui: &mut Ui) -> bool {
         let field = Rect::from_center_size(row.center(), egui::vec2(width, row.height()));
         let mut middle = part(ui, center);
         middle.set_clip_rect(field.intersect(ui.clip_rect()));
-        search_field(open, &mut middle, field);
+        let toggle = search_field(open, &mut middle, field);
+        if open.view.is_none() {
+            options(open, ui, field, toggle.as_ref());
+        }
 
         if open.tuning {
             tune(open, ui);
@@ -546,8 +582,15 @@ fn icon(ui: &mut Ui, glyph: &str, what: &str) -> egui::Response {
 }
 
 /// What to search for, with a cross that clears it.
-fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) {
+/// The button of the options, if there is one.
+fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) -> Option<egui::Response> {
     let in_scene = open.view.is_some();
+    // Over all scenes, the options too, at the end of the field.
+    let end = if in_scene {
+        rect.right()
+    } else {
+        rect.right() - 26.0
+    };
     let hint = if in_scene {
         "Search this scene"
     } else {
@@ -560,7 +603,7 @@ fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) {
             .hint_text(hint)
             .margin(egui::Margin {
                 left: 6,
-                right: 26,
+                right: (rect.right() - end) as i8 + 26,
                 top: 4,
                 bottom: 4,
             }),
@@ -570,7 +613,7 @@ fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) {
     }
     if !words.is_empty() {
         let cross = Rect::from_center_size(
-            egui::pos2(rect.right() - 13.0, rect.center().y),
+            egui::pos2(end - 13.0, rect.center().y),
             egui::vec2(20.0, 20.0),
         );
         let clear = ui
@@ -580,6 +623,32 @@ fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) {
             words.clear();
             find.request_focus();
         }
+    }
+    // Above the field, which would take its clicks.
+    let mut toggle = None;
+    if !in_scene {
+        let place = Rect::from_center_size(
+            egui::pos2(rect.right() - 14.0, rect.center().y),
+            egui::vec2(24.0, 22.0),
+        );
+        let filtered = open.search.range != Range::All;
+        let response = ui
+            .put(place, egui::Button::new("").frame(false))
+            .on_hover_text(match filtered {
+                true => format!("Search options: {}", range_name(open.search.range)),
+                false => "Search options".to_owned(),
+            });
+        let ink = if filtered || open.options {
+            ACCENT
+        } else {
+            ui.visuals().widgets.style(&response).fg_stroke.color
+        };
+        let square = Rect::from_center_size(place.center(), egui::vec2(13.0, 12.0));
+        crate::chrome::sliders(ui.painter(), square, ink);
+        if response.clicked() {
+            open.options = !open.options;
+        }
+        toggle = Some(response);
     }
     // Escape leaves the field only, not the scene.
     if find.lost_focus() {
@@ -591,6 +660,7 @@ fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) {
         crate::scene::next_found(open, back);
         find.request_focus();
     }
+    toggle
 }
 
 pub fn close(open: &mut Open) {
@@ -598,42 +668,103 @@ pub fn close(open: &mut Open) {
     open.view = None;
 }
 
-fn filters(open: &mut Open, ui: &mut Ui) {
-    let search = &mut open.search;
-    let name = |range| match range {
+fn range_name(range: Range) -> &'static str {
+    match range {
         Range::All => "Any time",
         Range::Days(1) => "Today",
         Range::Days(7) => "Last 7 days",
         Range::Days(_) => "Last 30 days",
         Range::Custom => "Between",
-    };
-    egui::ComboBox::from_id_salt("range")
-        .selected_text(name(search.range))
-        .show_ui(ui, |ui| {
-            for range in [
-                Range::All,
-                Range::Days(1),
-                Range::Days(7),
-                Range::Days(30),
-                Range::Custom,
-            ] {
-                ui.selectable_value(&mut search.range, range, name(range));
-            }
+    }
+}
+
+/// Under the field: what else the search can be told, as a form.
+fn options(open: &mut Open, ui: &Ui, field: Rect, toggle: Option<&egui::Response>) {
+    if !open.options {
+        return;
+    }
+    let mut done = false;
+    let shown = egui::Area::new(egui::Id::unique("search options"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(field.left_bottom() + egui::vec2(0.0, 6.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .inner_margin(16.0)
+                .show(ui, |ui| {
+                    ui.set_width(field.width() - 32.0);
+                    let search = &mut open.search;
+                    egui::Grid::new("search options grid")
+                        .num_columns(2)
+                        .spacing([18.0, 14.0])
+                        .show(ui, |ui| {
+                            ui.label("Has the words");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut search.words)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+                            ui.label("When");
+                            ui.horizontal_wrapped(|ui| {
+                                for range in [
+                                    Range::All,
+                                    Range::Days(1),
+                                    Range::Days(7),
+                                    Range::Days(30),
+                                    Range::Custom,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut search.range,
+                                        range,
+                                        range_name(range),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+                            if search.range == Range::Custom {
+                                for (label, text, hint) in [
+                                    ("From", &mut search.from, "2026-12-01"),
+                                    ("To", &mut search.to, "2026-12-31"),
+                                ] {
+                                    ui.label(label);
+                                    let wrong = !text.trim().is_empty()
+                                        && text.trim().parse::<Date>().is_err();
+                                    let mut edit = egui::TextEdit::singleline(text)
+                                        .hint_text(hint)
+                                        .desired_width(110.0);
+                                    if wrong {
+                                        edit = edit.text_color(Color32::LIGHT_RED);
+                                    }
+                                    ui.add(edit).on_hover_text("Year-month-day");
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    ui.add_space(10.0);
+                    let row = egui::vec2(ui.available_width(), 30.0);
+                    let right = egui::Layout::right_to_left(egui::Align::Center);
+                    ui.allocate_ui_with_layout(row, right, |ui| {
+                        let search =
+                            egui::Button::new(RichText::new("Search").color(Color32::BLACK))
+                                .fill(ACCENT)
+                                .min_size(egui::vec2(80.0, 28.0));
+                        done |= ui.add(search).clicked();
+                        if ui.button("Reset").clicked() {
+                            let words = std::mem::take(&mut open.search.words);
+                            open.search.range = Range::All;
+                            open.search.from.clear();
+                            open.search.to.clear();
+                            open.search.words = words;
+                        }
+                    });
+                });
         });
-    if search.range == Range::Custom {
-        for (text, hint) in [
-            (&mut search.from, "2026-12-01"),
-            (&mut search.to, "2026-12-31"),
-        ] {
-            let wrong = !text.trim().is_empty() && text.trim().parse::<Date>().is_err();
-            let mut edit = egui::TextEdit::singleline(text)
-                .hint_text(hint)
-                .desired_width(80.0);
-            if wrong {
-                edit = edit.text_color(Color32::LIGHT_RED);
-            }
-            ui.add(edit);
-        }
+    let rect = shown.response.rect;
+    let clicked_away = ui.input(|i| {
+        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p))
+    }) && !toggle.is_some_and(|t| t.hovered());
+    let keys = ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter));
+    if done || clicked_away || keys {
+        open.options = false;
     }
 }
 
@@ -642,7 +773,7 @@ fn thumbnails(open: &mut Open, ui: &mut Ui) {
     let screens = open.screens();
     let before = open.prefs.clone();
     // Stays open for more than one click.
-    egui::containers::menu::MenuButton::new(RichText::new("🖼").size(16.0))
+    let (response, _) = egui::containers::menu::MenuButton::new(RichText::new("🖼").size(16.0))
         .config(
             egui::containers::menu::MenuConfig::new()
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
@@ -663,6 +794,7 @@ fn thumbnails(open: &mut Open, ui: &mut Ui) {
                 }
             }
         });
+    response.on_hover_text("Screens shown on the cards");
     if open.prefs != before {
         open.prefs.save();
     }

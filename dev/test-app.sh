@@ -41,12 +41,12 @@ arch=$work/arch; pass=$("$bin/examples/demo" "$arch"); [ -n "$pass" ]; check $? 
 swaymsg -t get_tree | grep -q '"app_id": "io.github.morrolinux.wayrecall.app"'; check $? "a window"
 shot 01-locked; typed "abacus abacus"; key Return; sleep 4; shot 02-refused; over 01-locked 02-refused 0.0005; check $? "a wrong passphrase is refused"
 printf '%s\n' "$pass" | wl-copy; sleep 1; ctrl v; shot 02b-pasted; key Return; sleep 10; shot 03-home; over 02-refused 03-home 0.03; check $? "unlocked with a pasted passphrase: cards"
-click 1455 20; shot 03b-menu; over 03-home 03b-menu 0.002; check $? "menu of the thumbnails"
+click 1348 20; shot 03b-menu; over 03-home 03b-menu 0.001; check $? "menu of the thumbnails"
 prefs=$HOME/.config/wayrecall/app.json
-click 1453 48; click 1453 97; key Escape; at 1400 700; sleep 4; shot 03c-two; over 03-home 03c-two 0.02; check $? "two screens in the thumbnails"
+click 1347 48; click 1347 97; key Escape; at 1400 700; sleep 4; shot 03c-two; over 03-home 03c-two 0.02; check $? "two screens in the thumbnails"
 [ "$(jq -c .hidden "$prefs")" = '["DP-1","DP-3"]' ]; check $? "the choice is kept"
-click 1455 20; shot 03d; click 1453 72; click 1453 121; key Escape; at 1400 700; sleep 1; [ "$(jq '.hidden | length' "$prefs")" = 3 ]; check $? "the last screen stays ($(jq -c .hidden "$prefs"))"
-click 1455 20; click 1453 48; click 1453 72; click 1453 97; key Escape; at 1400 700; sleep 2; jq -c .hidden "$prefs"
+click 1348 20; shot 03d; click 1347 72; click 1347 121; key Escape; at 1400 700; sleep 1; [ "$(jq '.hidden | length' "$prefs")" = 3 ]; check $? "the last screen stays ($(jq -c .hidden "$prefs"))"
+click 1348 20; click 1347 48; click 1347 72; click 1347 97; key Escape; at 1400 700; sleep 2; jq -c .hidden "$prefs"
 at 380 130; sleep 2; shot 04-hover
 python3 -I -c 'import sys
 from PIL import Image
