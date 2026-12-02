@@ -81,6 +81,7 @@ check $? "the last picture kept is the current screen"
 "$bin" retention --full 7 --text forever >/dev/null && "$bin" retention >"$work/log" && grep -qx 'full: 7 days' "$work/log" && grep -qx 'text: forever' "$work/log" && grep -qx 'thin: 90 days' "$work/log"; check $? "retention settings"
 ! "$bin" retention --full 5 --text 4 >/dev/null 2>&1 && ! "$bin" retention --audio forever --text 90 >/dev/null 2>&1; check $? "nothing is kept longer than text"
 "$bin" settings --slot 2 | grep -q '2 minutes' && ! "$bin" settings --slot 3 >/dev/null 2>&1 && "$bin" settings --slot 5 >/dev/null; check $? "slot settings"
+"$bin" settings --interval 2 --ocr off --audio mic,system --quality 70 >"$work/log" && grep -qx 'audio: mic,system' "$work/log" && grep -qx 'ocr: off' "$work/log" && ! "$bin" settings --audio radio >/dev/null 2>&1 && ! "$bin" settings --interval 0 >/dev/null 2>&1 && "$bin" settings --interval 5 --ocr on --audio none --quality 85 | grep -qx 'audio: none'; check $? "how to record"
 ! "$bin" retention --full 0 >/dev/null 2>&1 && ! "$bin" retention --full x >/dev/null 2>&1; check $? "bad retention is refused"
 now=$(total); "$bin" retention --apply | grep -q '^0 packs deleted' && [ "$(total)" = "$now" ]; check $? "nothing recent is deleted"
 before=$(total)

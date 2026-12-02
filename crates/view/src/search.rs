@@ -39,17 +39,13 @@ pub fn spans(index: &Index, words: &str, filter: &Filter) -> Outcome<Vec<Match>>
     let to = if filter.to == 0 { u64::MAX } else { filter.to };
     let mut out = Vec::new();
     for (term, spans) in index.spans(words, filter.from, to)?.into_iter().enumerate() {
-        out.extend(
-            spans
-                .into_iter()
-                .map(|s: Span| Match {
-                    source: s.source,
-                    first: s.first,
-                    last: s.last,
-                    text: s.text,
-                    term,
-                }),
-        );
+        out.extend(spans.into_iter().map(|s: Span| Match {
+            source: s.source,
+            first: s.first,
+            last: s.last,
+            text: s.text,
+            term,
+        }));
     }
     Ok(out)
 }

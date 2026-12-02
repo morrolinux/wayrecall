@@ -12,6 +12,7 @@ use jiff::{Timestamp, ToSpan};
 use wayrecall_core::account::Account;
 use wayrecall_core::manifest::Entry;
 use wayrecall_core::pack::Level;
+use wayrecall_core::settings::{AudioSource, Settings};
 use wayrecall_core::speech;
 use wayrecall_core::store::{Found, NewStore, Problem, Reader, Recorder, Store};
 use wayrecall_index::{Hit, Index};
@@ -79,17 +80,101 @@ pub struct RetentionChange {
     apply: bool,
 }
 
-pub fn settings(location: &Location, slot: Option<u64>, screens: Vec<String>) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OnOff {
+    On,
+    Off,
+}
+
+/// What to change in the settings; only what is given.
+#[derive(Args, Default)]
+pub struct SettingsChange {
+    /// Minutes after which what was recorded can be read: 1, 2, 5 or 10.
+    #[arg(long, value_name = "MINUTES")]
+    pub slot: Option<u64>,
+    /// Screens to capture, by name (`wayrecall probe` lists them), or
+    /// "all".
+    #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+    pub screens: Vec<String>,
+    /// Seconds between screenshots.
+    #[arg(long, value_name = "SECONDS")]
+    pub interval: Option<f64>,
+    /// Read the text on the screen, to search it.
+    #[arg(long, value_enum)]
+    pub ocr: Option<OnOff>,
+    /// JPEG quality, 1 to 100.
+    #[arg(long)]
+    pub quality: Option<u8>,
+    /// Audio to record: mic, system, both, or "none". Other people are
+    /// recorded too.
+    #[arg(long, value_name = "SOURCES", value_delimiter = ',')]
+    pub audio: Vec<String>,
+    /// Write down what is said.
+    #[arg(long, value_enum)]
+    pub transcription: Option<OnOff>,
+}
+
+impl SettingsChange {
+    fn any(&self) -> bool {
+        self.slot.is_some()
+            || !self.screens.is_empty()
+            || self.interval.is_some()
+            || self.ocr.is_some()
+            || self.quality.is_some()
+            || !self.audio.is_empty()
+            || self.transcription.is_some()
+    }
+
+    /// Changes them; checked when written.
+    pub fn apply(&self, settings: &mut Settings) -> Result<()> {
+        if let Some(minutes) = self.slot {
+            settings.slot_minutes = minutes;
+        }
+        if !self.screens.is_empty() {
+            let all = self.screens.iter().any(|s| s == "all");
+            ensure!(!all || self.screens.len() == 1, "either all, or some names");
+            settings.screens = if all {
+                Vec::new()
+            } else {
+                self.screens.clone()
+            };
+        }
+        if let Some(seconds) = self.interval {
+            settings.interval_seconds = seconds;
+        }
+        if let Some(ocr) = self.ocr {
+            settings.ocr = ocr == OnOff::On;
+        }
+        if let Some(quality) = self.quality {
+            settings.quality = quality;
+        }
+        if !self.audio.is_empty() {
+            let none = self.audio.iter().any(|s| s == "none");
+            ensure!(
+                !none || self.audio.len() == 1,
+                "either none, or some sources"
+            );
+            settings.audio = Vec::new();
+            for name in self.audio.iter().filter(|_| !none) {
+                settings.audio.push(match name.as_str() {
+                    "mic" => AudioSource::Mic,
+                    "system" => AudioSource::System,
+                    _ => bail!("{name}: the sources are mic and system"),
+                });
+            }
+        }
+        if let Some(transcription) = self.transcription {
+            settings.transcription = transcription == OnOff::On;
+        }
+        Ok(())
+    }
+}
+
+pub fn settings(location: &Location, change: &SettingsChange) -> Result<()> {
     let store = location.open()?;
     let mut settings = store.settings()?;
-    let change = slot.is_some() || !screens.is_empty();
-    if let Some(minutes) = slot {
-        settings.slot_minutes = minutes;
-    }
-    if !screens.is_empty() {
-        let all = screens.iter().any(|s| s == "all");
-        ensure!(!all || screens.len() == 1, "either all, or some names");
-        settings.screens = if all { Vec::new() } else { screens };
+    if change.any() {
+        change.apply(&mut settings)?;
         // One that is not connected now may be later.
         if let Ok(globals) = crate::capture::wayland::probe() {
             for name in &settings.screens {
@@ -98,18 +183,31 @@ pub fn settings(location: &Location, slot: Option<u64>, screens: Vec<String>) ->
                 }
             }
         }
-    }
-    if change {
         store.set_settings(&settings)?;
     }
+    let on = |b| if b { "on" } else { "off" };
     println!("slot: {} minutes", settings.slot_minutes);
     if settings.screens.is_empty() {
         println!("screens: all");
     } else {
         println!("screens: {}", settings.screens.join(", "));
     }
-    if change {
-        println!("a running recorder uses it from its next start");
+    println!("interval: {} seconds", settings.interval_seconds);
+    println!("ocr: {}", on(settings.ocr));
+    println!("quality: {}", settings.quality);
+    let audio: Vec<_> = settings
+        .audio
+        .iter()
+        .map(|s| crate::audio::Source::from(*s).option())
+        .collect();
+    if audio.is_empty() {
+        println!("audio: none");
+    } else {
+        println!("audio: {}", audio.join(","));
+    }
+    println!("transcription: {}", on(settings.transcription));
+    if change.any() {
+        println!("a running recorder uses them from its next start");
     }
     Ok(())
 }

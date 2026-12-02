@@ -36,6 +36,7 @@ use wayrecall_audio::Piece;
 use wayrecall_core::event::{self, Event, Reason, Screen};
 use wayrecall_core::pack::Level;
 use wayrecall_core::record::Info;
+use wayrecall_core::settings::Settings;
 use wayrecall_core::store::Recorder;
 use wayrecall_core::{speech, text};
 
@@ -61,9 +62,10 @@ enum Command {
     Run {
         #[command(flatten)]
         options: Options,
-        /// Seconds between screenshots.
-        #[arg(long, default_value_t = 5.0)]
-        interval: f64,
+        /// Seconds between screenshots [default: as in `settings`, 5 unless
+        /// changed].
+        #[arg(long)]
+        interval: Option<f64>,
         /// Stop after this many rounds; runs until interrupted by default.
         #[arg(long)]
         count: Option<u64>,
@@ -120,34 +122,24 @@ enum Command {
     /// Turn the recording of audio off and on again, without restarting.
     Audio {
         #[arg(value_enum)]
-        state: OnOff,
+        state: archive::OnOff,
     },
     /// The model that writes down what is said.
     Speech {
         #[command(subcommand)]
         action: speech_model::Action,
     },
-    /// Show or change how this PC records.
+    /// Show or change how this PC records. The recorder reads them when it
+    /// starts; `run` options change them for that run only.
     Settings {
-        /// Minutes after which what was recorded can be read: 1, 2, 5 or 10.
-        #[arg(long, value_name = "MINUTES")]
-        slot: Option<u64>,
-        /// Screens to capture, by name (`wayrecall probe` lists them), or
-        /// "all".
-        #[arg(long, value_name = "NAMES", value_delimiter = ',')]
-        screens: Vec<String>,
+        #[command(flatten)]
+        change: archive::SettingsChange,
     },
     /// Replace the passphrase.
     ChangePassphrase {
         #[command(flatten)]
         unlock: Unlock,
     },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum OnOff {
-    On,
-    Off,
 }
 
 #[derive(Args)]
@@ -166,15 +158,20 @@ struct Options {
     #[arg(long, value_name = "DIR", conflicts_with = "dry_run")]
     debug_plain: Option<PathBuf>,
     /// Do not read the text on the screen: what is recorded cannot be searched.
+    /// As in `settings` by default, which is to read it.
     #[arg(long)]
     no_ocr: bool,
     /// Threads reading text, at the lowest priority.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=16))]
     ocr_threads: u8,
     /// Also record audio: mic, system or both. Other people are recorded too.
-    #[arg(long, value_enum, value_delimiter = ',', conflicts_with_all = ["dry_run", "debug_plain"])]
+    /// As in `settings` by default, which is none unless changed.
+    #[arg(long, value_enum, value_delimiter = ',', conflicts_with_all = ["dry_run", "debug_plain", "no_audio"])]
     audio: Vec<Source>,
-    /// Do not write down what is said.
+    /// Record no audio, whatever `settings` say.
+    #[arg(long)]
+    no_audio: bool,
+    /// Do not write down what is said. As in `settings` by default.
     #[arg(long)]
     no_transcription: bool,
     /// Print a line for every capture. On a visible terminal this changes the
@@ -184,9 +181,9 @@ struct Options {
     /// Store every picture, even when nothing changed.
     #[arg(long)]
     keep_all: bool,
-    /// JPEG quality.
-    #[arg(long, default_value_t = 85, value_parser = clap::value_parser!(u8).range(1..=100))]
-    quality: u8,
+    /// JPEG quality [default: as in `settings`, 85 unless changed].
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+    quality: Option<u8>,
 }
 
 /// Identity towards the desktop; also the name of the desktop file.
@@ -223,20 +220,17 @@ fn command() -> Result<()> {
         Command::Init => archive::init(location),
         Command::Shot { options } => {
             ensure!(options.audio.is_empty(), "audio is recorded by `run`");
-            run(location, options, Duration::ZERO, Some(1))
+            run(location, options, Some(0.0), Some(1))
         }
         Command::Run {
             options,
             interval,
             count,
         } => {
-            ensure!(interval > 0.0, "the interval must be positive");
-            run(
-                location,
-                options,
-                Duration::try_from_secs_f64(interval)?,
-                count,
-            )
+            if let Some(seconds) = interval {
+                ensure!(seconds > 0.0, "the interval must be positive");
+            }
+            run(location, options, interval, count)
         }
         Command::Status => archive::status(location),
         Command::List { unlock, period } => archive::list(location, &unlock, &period),
@@ -249,8 +243,8 @@ fn command() -> Result<()> {
         Command::Verify { unlock, deep } => archive::verify(location, &unlock, deep),
         Command::Service { action } => service::run(&action, location),
         Command::Retention { change } => archive::retention(location, &change),
-        Command::Settings { slot, screens } => archive::settings(location, slot, screens),
-        Command::Audio { state } => audio::switch(state == OnOff::On),
+        Command::Settings { change } => archive::settings(location, &change),
+        Command::Audio { state } => audio::switch(state == archive::OnOff::On),
         Command::Speech { action } => speech_model::run(&action),
         Command::ChangePassphrase { unlock } => archive::change_passphrase(location, &unlock),
     }
@@ -700,21 +694,32 @@ fn probe() -> Result<()> {
     Ok(())
 }
 
+/// The interval is that of the settings if none is given; zero for one shot.
 fn run(
     location: &Location,
     mut options: Options,
-    interval: Duration,
+    interval: Option<f64>,
     count: Option<u64>,
 ) -> Result<()> {
-    if options.outputs.is_empty() && !options.dry_run && options.debug_plain.is_none() {
-        // Without an archive it is found out below.
-        if let Ok(store) = location.open() {
-            options.outputs = store
-                .settings()
-                .map_err(|e| Final::error(format!("{e:#}")))?
-                .screens;
-        }
+    let plain = options.dry_run || options.debug_plain.is_some();
+    // Without an archive it is found out below.
+    let settings = match location.open() {
+        Ok(store) => store
+            .settings()
+            .map_err(|e| Final::error(format!("{e:#}")))?,
+        Err(_) => Settings::default(),
+    };
+    if options.outputs.is_empty() && !plain {
+        options.outputs = settings.screens.clone();
     }
+    options.no_ocr |= !settings.ocr;
+    options.no_transcription |= !settings.transcription;
+    options.quality.get_or_insert(settings.quality);
+    let once = interval == Some(0.0);
+    if options.audio.is_empty() && !options.no_audio && !plain && !once {
+        options.audio = settings.audio.iter().map(|s| Source::from(*s)).collect();
+    }
+    let interval = Duration::try_from_secs_f64(interval.unwrap_or(settings.interval_seconds))?;
     // Before asking for consent: a missing archive is found out first.
     let mut sink = Sink::open(location, &options)?;
     let result = capture_loop(&mut sink, &options, interval, count);
@@ -789,7 +794,7 @@ fn capture_loop(
         for shot in shots {
             let done = shot.result.and_then(|image| {
                 let image = Arc::new(image);
-                let done = sink.save(stamp, &shot.output, &image, options.quality)?;
+                let done = sink.save(stamp, &shot.output, &image, options.quality.unwrap_or(85))?;
                 Ok(format!("{}x{} {done}", image.width, image.height))
             });
             match done {

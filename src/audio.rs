@@ -28,6 +28,25 @@ pub enum Source {
     System,
 }
 
+impl From<wayrecall_core::settings::AudioSource> for Source {
+    fn from(source: wayrecall_core::settings::AudioSource) -> Self {
+        use wayrecall_core::settings::AudioSource as A;
+        match source {
+            A::Mic => Self::Mic,
+            A::System => Self::System,
+        }
+    }
+}
+
+impl From<Source> for wayrecall_core::settings::AudioSource {
+    fn from(source: Source) -> Self {
+        match source {
+            Source::Mic => Self::Mic,
+            Source::System => Self::System,
+        }
+    }
+}
+
 impl Source {
     /// As stored in the archive.
     pub fn name(self) -> &'static str {

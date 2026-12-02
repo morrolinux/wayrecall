@@ -8,6 +8,7 @@ use tempfile::TempDir;
 use wayrecall_core::account::Account;
 use wayrecall_core::pack::Level;
 use wayrecall_core::record::Info;
+use wayrecall_core::settings::Settings;
 use wayrecall_core::store::{NewStore, Reader, Recorder, Store};
 
 /// 2026-12-01 10:00:00 UTC
@@ -432,6 +433,51 @@ fn the_slot_can_be_changed() {
     // Damaged settings are not the defaults.
     fs::write(case.base.join("settings.json"), b"{}").unwrap();
     assert!(Recorder::open(case.store()).is_err());
+}
+
+#[test]
+fn how_to_record_is_in_the_settings() {
+    use wayrecall_core::settings::AudioSource;
+    let case = Case::new();
+    // Written before these could be set: as before.
+    fs::write(
+        case.base.join("settings.json"),
+        br#"{"v":1,"slot_minutes":5}"#,
+    )
+    .unwrap();
+    let mut settings = case.store().settings().unwrap();
+    assert_eq!(settings, Default::default());
+    assert!(settings.ocr && settings.transcription && settings.audio.is_empty());
+    assert!(settings.interval_seconds == 5.0 && settings.quality == 85);
+    settings.interval_seconds = 2.5;
+    settings.ocr = false;
+    settings.quality = 70;
+    settings.audio = vec![AudioSource::Mic, AudioSource::System];
+    settings.transcription = false;
+    case.store().set_settings(&settings).unwrap();
+    assert_eq!(case.store().settings().unwrap(), settings);
+    let written = fs::read_to_string(case.base.join("settings.json")).unwrap();
+    assert!(
+        written.contains(r#""mic""#) && written.contains(r#""system""#),
+        "{written}"
+    );
+    let changes: [fn(&mut Settings); 6] = [
+        |s| s.interval_seconds = 0.0,
+        |s| s.interval_seconds = f64::NAN,
+        |s| s.interval_seconds = 601.0,
+        |s| s.quality = 0,
+        |s| s.quality = 101,
+        |s| s.audio = vec![AudioSource::Mic, AudioSource::Mic],
+    ];
+    for change in changes {
+        let mut wrong = settings.clone();
+        change(&mut wrong);
+        assert!(case.store().set_settings(&wrong).is_err(), "{wrong:?}");
+    }
+    // Unknown sources are not left out.
+    let other = br#"{"v":1,"slot_minutes":5,"audio":["radio"]}"#;
+    fs::write(case.base.join("settings.json"), other).unwrap();
+    assert!(case.store().settings().is_err());
 }
 
 #[test]

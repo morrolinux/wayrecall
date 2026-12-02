@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
 
-use crate::archive::Location;
+use crate::archive::{Location, SettingsChange};
 use crate::audio::Source;
 use crate::{APP_ID, EXIT_FINAL};
 
@@ -18,21 +18,11 @@ const MARK: &str = "WAYRECALL_SERVICE";
 
 #[derive(Subcommand)]
 pub enum Action {
-    /// Install and start it; it will also start at every login.
+    /// Install and start it; it will also start at every login. It records
+    /// as the settings say: what is given here changes them.
     Install {
-        /// Seconds between screenshots.
-        #[arg(long, default_value_t = 5.0)]
-        interval: f64,
-        /// Do not read the text on the screen.
-        #[arg(long)]
-        no_ocr: bool,
-        /// Also record audio: mic, system or both. Other people are recorded
-        /// too.
-        #[arg(long, value_enum, value_delimiter = ',')]
-        audio: Vec<Source>,
-        /// Do not write down what is said.
-        #[arg(long)]
-        no_transcription: bool,
+        #[command(flatten)]
+        change: SettingsChange,
     },
     /// Stop it and remove it. The archive is not touched.
     Remove,
@@ -80,7 +70,8 @@ fn quote(path: &Path) -> Result<String> {
     Ok(out)
 }
 
-fn unit(exe: &Path, archive: &Path, interval: f64, options: &str) -> Result<String> {
+/// How it records is in the settings, read at each start.
+fn unit(exe: &Path, archive: &Path) -> Result<String> {
     Ok(format!(
         "[Unit]\n\
          Description=Wayrecall screen recorder\n\
@@ -92,7 +83,7 @@ fn unit(exe: &Path, archive: &Path, interval: f64, options: &str) -> Result<Stri
          \n\
          [Service]\n\
          Type=exec\n\
-         ExecStart={} --archive {} run --interval {interval}{}\n\
+         ExecStart={} --archive {} run\n\
          Environment={MARK}=1\n\
          Restart=on-failure\n\
          RestartSec=10\n\
@@ -111,7 +102,6 @@ fn unit(exe: &Path, archive: &Path, interval: f64, options: &str) -> Result<Stri
          WantedBy=graphical-session.target\n",
         quote(exe)?,
         quote(archive)?,
-        options,
     ))
 }
 
@@ -132,24 +122,13 @@ fn write(path: &Path, text: &str) -> Result<()> {
 
 pub fn run(action: &Action, location: &Location) -> Result<()> {
     match action {
-        Action::Install {
-            interval,
-            no_ocr,
-            audio,
-            no_transcription,
-        } => {
-            let mut options = String::new();
-            if *no_ocr {
-                options += " --no-ocr";
-            }
-            if !audio.is_empty() {
-                let names: Vec<_> = audio.iter().map(|s| s.option()).collect();
-                options += &format!(" --audio {}", names.join(","));
-            }
-            if *no_transcription {
-                options += " --no-transcription";
-            }
-            install(location, *interval, &options)
+        Action::Install { change } => {
+            // Not in the middle of the night at some login.
+            let store = location.open()?;
+            let mut settings = store.settings()?;
+            change.apply(&mut settings)?;
+            store.set_settings(&settings)?;
+            install(location)
         }
         Action::Remove => {
             ensure!(unit_path()?.exists(), "the service is not installed");
@@ -179,13 +158,7 @@ pub fn run(action: &Action, location: &Location) -> Result<()> {
     }
 }
 
-fn install(location: &Location, interval: f64, options: &str) -> Result<()> {
-    ensure!(
-        interval.is_finite() && interval > 0.0,
-        "the interval must be positive"
-    );
-    // Not in the middle of the night at some login.
-    location.open()?;
+fn install(location: &Location) -> Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     if exe.components().any(|c| c.as_os_str() == "target") {
         eprintln!(
@@ -193,10 +166,7 @@ fn install(location: &Location, interval: f64, options: &str) -> Result<()> {
             exe.display()
         );
     }
-    write(
-        &unit_path()?,
-        &unit(&exe, &location.path()?, interval, options)?,
-    )?;
+    write(&unit_path()?, &unit(&exe, &location.path()?)?)?;
     write(
         &desktop_path()?,
         &format!(
@@ -275,17 +245,9 @@ mod tests {
 
     #[test]
     fn unit_paths_are_quoted() {
-        let text = unit(
-            Path::new("/a b/50%/$x/\"q\"/w"),
-            Path::new("/data"),
-            5.0,
-            "",
-        )
-        .unwrap();
-        assert!(text.contains(
-            "ExecStart=\"/a b/50%%/$$x/\\\"q\\\"/w\" --archive \"/data\" run --interval 5\n"
-        ));
+        let text = unit(Path::new("/a b/50%/$x/\"q\"/w"), Path::new("/data")).unwrap();
+        assert!(text.contains("ExecStart=\"/a b/50%%/$$x/\\\"q\\\"/w\" --archive \"/data\" run\n"));
         assert!(text.contains("RestartPreventExitStatus=3\n"));
-        assert!(unit(Path::new("/a\nExecStart=/evil"), Path::new("/d"), 5.0, "").is_err());
+        assert!(unit(Path::new("/a\nExecStart=/evil"), Path::new("/d")).is_err());
     }
 }

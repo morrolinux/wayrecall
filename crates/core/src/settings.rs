@@ -5,7 +5,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::{check_version, time, VERSION};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What is heard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioSource {
+    /// The microphone.
+    Mic,
+    /// What the PC plays.
+    System,
+}
+
+/// Seconds between screenshots: no less, and no more.
+pub const INTERVAL: std::ops::RangeInclusive<f64> = 0.25..=600.0;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     v: u32,
@@ -14,6 +27,33 @@ pub struct Settings {
     /// Names of the screens to capture; all of them if empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub screens: Vec<String>,
+    /// Seconds between screenshots.
+    #[serde(default = "interval")]
+    pub interval_seconds: f64,
+    /// Whether the text on the screen is read, to be searched.
+    #[serde(default = "yes")]
+    pub ocr: bool,
+    /// JPEG quality, 1 to 100.
+    #[serde(default = "quality")]
+    pub quality: u8,
+    /// What is heard and recorded; nothing if empty. Other people too.
+    #[serde(default)]
+    pub audio: Vec<AudioSource>,
+    /// Whether what is said is written down, if heard.
+    #[serde(default = "yes")]
+    pub transcription: bool,
+}
+
+fn interval() -> f64 {
+    5.0
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn quality() -> u8 {
+    85
 }
 
 impl Default for Settings {
@@ -22,12 +62,17 @@ impl Default for Settings {
             v: VERSION,
             slot_minutes: time::SLOT_MS / 60_000,
             screens: Vec::new(),
+            interval_seconds: interval(),
+            ocr: true,
+            quality: quality(),
+            audio: Vec::new(),
+            transcription: true,
         }
     }
 }
 
 impl Settings {
-    pub(crate) fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         check_version(self.v)?;
         // They all divide a day: a pack belongs to one.
         ensure!(
@@ -38,6 +83,20 @@ impl Settings {
             self.screens.iter().all(|s| !s.trim().is_empty()),
             "a screen without a name"
         );
+        ensure!(
+            INTERVAL.contains(&self.interval_seconds),
+            "screenshots are taken every {} to {} seconds",
+            INTERVAL.start(),
+            INTERVAL.end()
+        );
+        ensure!(
+            (1..=100).contains(&self.quality),
+            "the quality goes from 1 to 100"
+        );
+        let mut audio = self.audio.clone();
+        audio.sort();
+        audio.dedup();
+        ensure!(audio.len() == self.audio.len(), "a source of audio twice");
         Ok(())
     }
 
