@@ -608,7 +608,28 @@ fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
     ui.add_space(6.0);
     let words = terms(&view.search.words);
     let mut to = None;
-    egui::ScrollArea::vertical()
+    // One line is followed: of those said at once, the last begun.
+    let current = day
+        .said
+        .iter()
+        .filter(|s| view.scene.contains(s.unix_ms) && (s.unix_ms..s.end()).contains(&view.at))
+        .map(|s| s.unix_ms)
+        .max();
+    // Scrolled by hand: the time follows the text, and not the other way.
+    let over = ui.rect_contains_pointer(ui.max_rect());
+    let by_hand = over
+        && ui.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+                || i.smooth_scroll_delta != egui::Vec2::ZERO
+                || (i.pointer.primary_down()
+                    && i.pointer
+                        .press_origin()
+                        .is_some_and(|p| p.x > ui.max_rect().right() - 14.0))
+        });
+    let mut rows: Vec<(Rect, u64)> = Vec::new();
+    let output = egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
             let mut any = false;
@@ -634,10 +655,11 @@ fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
                 if response.clicked() {
                     to = Some(said.unix_ms);
                 }
-                if now && view.followed != said.unix_ms {
+                if !by_hand && current == Some(said.unix_ms) && view.followed != said.unix_ms {
                     view.followed = said.unix_ms;
                     response.scroll_to_me(Some(egui::Align::Center));
                 }
+                rows.push((response.rect, said.unix_ms));
                 ui.add_space(6.0);
             }
             if !any {
@@ -671,6 +693,17 @@ fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
                     });
             }
         });
+    // The line in the middle of what is seen; the last one, past them.
+    let middle = output.inner_rect.center().y;
+    let line = rows
+        .iter()
+        .take_while(|(rect, _)| rect.top() <= middle)
+        .last()
+        .map(|(_, at)| *at);
+    if let Some(at) = line.filter(|at| by_hand && current != Some(*at)) {
+        view.followed = at;
+        to = Some(at);
+    }
     if let Some(at) = to {
         seek(open, view, at);
     }
