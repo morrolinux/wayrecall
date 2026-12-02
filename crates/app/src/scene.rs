@@ -101,6 +101,9 @@ const LANE_NAME: std::ops::RangeInclusive<f32> = 36.0..=200.0;
 const AHEAD: u64 = 60_000;
 /// Text read this long before a picture may not be on it any more.
 const SAME_MS: u64 = 30_000;
+/// From this speed on, screens are shown as thumbnails: larger pictures
+/// cannot be decoded as fast as they go by.
+const THUMBS_FROM: u64 = 64;
 
 pub struct View {
     date: Date,
@@ -518,8 +521,13 @@ fn screen(
         }
         return;
     };
-    // Until the large one is there, the small one.
-    let texture = if large {
+    // Too fast for anything but thumbnails; else until the large one is
+    // there, the small one.
+    let quick = open.player.speed() >= THUMBS_FROM;
+    let large = large && !quick;
+    let texture = if quick {
+        open.pictures.get(&open.worker, shot, Size::Tiny)
+    } else if large {
         open.pictures
             .get(&open.worker, shot, Size::Large)
             .or_else(|| open.pictures.get(&open.worker, shot, Size::Small))
@@ -650,8 +658,8 @@ fn play_button(ui: &mut Ui, rect: Rect, playing: bool) -> egui::Response {
     let response = ui
         .interact(rect, ui.scope_id().with("play"), Sense::click())
         .on_hover_text(format!(
-            "{what} (Space)\nFaster: A, twice as fast each time, up to 128×; \
-             as recorded again once paused"
+            "{what} (Space)\nFaster: A, twice as fast each time, up to 128×, \
+             thumbnails from 64×; as recorded again once paused"
         ));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, what));
     let painter = ui.painter();
@@ -728,6 +736,9 @@ fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
         let mut said = format!("{speed}×");
         if !open.player.heard() {
             said += ", no sound";
+        }
+        if speed >= THUMBS_FROM {
+            said += ", thumbnails";
         }
         ui.painter().text(
             button.right_center() + vec2(10.0, 0.0),
