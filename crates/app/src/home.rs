@@ -59,7 +59,8 @@ pub fn show(open: &mut Open, ui: &mut Ui) {
                 m.surrender_focus(id);
             }
         });
-        open.view = Some(View::new(c.date, c.scene, c.at, c.screen));
+        let words = open.search.words.clone();
+        open.view = Some(View::new(c.date, c.scene, c.at, c.screen, &words));
     }
 }
 

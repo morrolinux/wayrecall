@@ -53,7 +53,7 @@ ctrl f; typed "fattura marco"; sleep 6; shot 06b-none; ctrl a; typed "margine ma
 click 150 160 5; shot 08-result; over 07-found 08-result 0.1; check $? "a result opens its scene"
 key Escape; sleep 2; shot 09-scene; key Escape; sleep 1; shot 10-back; over 09-scene 10-back 0.05; check $? "Escape: all screens, then back"
 click 150 160 4; key Escape; sleep 2; shot 11-scene; drag 436 560 600 560; shot 11b-resized; over 11-scene 11b-resized 0.02; check $? "an edge can be dragged"
-ctrl f; ctrl a; key BackSpace; sleep 2; click 420 160 5; shot 12-scene; over 10-back 12-scene 0.05; check $? "a card opens its scene"
+key Escape; sleep 1; ctrl f; ctrl a; key BackSpace; sleep 2; click 420 160 5; shot 12-scene; over 10-back 12-scene 0.05; check $? "a card opens its scene"
 key space; sleep 2; shot 13-playing; kill -0 $p; check $? "playing without a sound card does no harm"
 key Escape; sleep 1; key Escape; sleep 1
 sleep 65; at 500 500; sleep 1; shot 14-relocked; over 01-locked 14-relocked 0.02; [ $? = 1 ]; check $? "locked again after a minute without use"

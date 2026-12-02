@@ -8,12 +8,12 @@ use eframe::egui::{
     StrokeKind, Ui,
 };
 use jiff::civil::Date;
-use wayrecall_view::{printable, Day, Page, Scene, Shot};
+use wayrecall_view::{printable, Day, Match, Page, Scene, Shot};
 
 use crate::composite::{in_a_row, Edge, Layout, Placed};
 use crate::home::{color, SINCE};
 use crate::times;
-use crate::ui::{self, Open, ACCENT};
+use crate::ui::{self, Open, SearchState, ACCENT};
 use crate::worker::Size;
 
 const LANE: f32 = 20.0;
@@ -32,10 +32,14 @@ pub struct View {
     layouts: HashMap<Vec<String>, Layout>,
     problem: Option<String>,
     followed: u64,
+    /// Over this scene only.
+    pub search: SearchState,
 }
 
 impl View {
-    pub fn new(date: Date, scene: Scene, at: u64, alone: Option<String>) -> Self {
+    /// With the words searched for over all scenes, if any.
+    pub fn new(date: Date, scene: Scene, at: u64, alone: Option<String>, words: &str) -> Self {
+        let search = SearchState::within(scene.start, scene.end - 1, words);
         Self {
             date,
             scene,
@@ -44,8 +48,46 @@ impl View {
             layouts: HashMap::new(),
             problem: None,
             followed: 0,
+            search,
         }
     }
+
+    /// Where the words are in this scene, by time.
+    fn found(&self) -> Vec<&Match> {
+        let Some(Ok(results)) = &self.search.results else {
+            return Vec::new();
+        };
+        let mut all: Vec<&Match> = results
+            .iter()
+            .flat_map(|(_, hit)| &hit.matches)
+            .filter(|m| m.first < self.scene.end && m.last >= self.scene.start)
+            .collect();
+        all.sort_by_key(|m| (self.when(m), m.source.clone()));
+        all.dedup_by_key(|m| (self.when(m), m.source.clone()));
+        all
+    }
+
+    /// When in the scene a match is first.
+    fn when(&self, m: &Match) -> u64 {
+        m.first.clamp(self.scene.start, self.scene.end - 1)
+    }
+}
+
+/// Goes to where the words are next, or before.
+pub fn next_found(open: &mut Open, back: bool) {
+    let Some(mut view) = open.view.take() else {
+        return;
+    };
+    let times: Vec<u64> = view.found().iter().map(|m| view.when(m)).collect();
+    let to = if back {
+        times.iter().rev().find(|t| **t < view.at).or(times.last())
+    } else {
+        times.iter().find(|t| **t > view.at).or(times.first())
+    };
+    if let Some(at) = to.copied() {
+        seek(open, &mut view, at);
+    }
+    open.view = Some(view);
 }
 
 pub fn show(open: &mut Open, ui: &mut Ui) {
@@ -279,7 +321,7 @@ fn screen(
     let since = view.scene.start.saturating_sub(SINCE);
     let shot = shot(day, &view.scene, name, view.at);
     let page = day.page_at(name, view.at.max(shot.map_or(0, |s| s.unix_ms)), since);
-    let words = terms(&open.search.words);
+    let words = terms(&view.search.words);
     let Some(shot) = shot else {
         match page {
             Some(page) => {
@@ -460,6 +502,11 @@ fn play_button(ui: &mut Ui, rect: Rect, playing: bool) -> egui::Response {
 /// Time from left to right: pictures of each screen, and voices.
 fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
     ui.add_space(6.0);
+    let found: Vec<(u64, String)> = view
+        .found()
+        .iter()
+        .map(|m| (view.when(m), m.source.clone()))
+        .collect();
     let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 36.0));
     ui.allocate_rect(row, Sense::hover());
     let part =
@@ -480,6 +527,16 @@ fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
         if right.button(format!("{name}: show all screens")).clicked() {
             view.alone = None;
         }
+    }
+    if !view.search.words.trim().is_empty() && !view.search.waiting {
+        let count = match found.len() {
+            0 => "not in this scene".to_owned(),
+            1 => "found once".to_owned(),
+            n => format!("found {n} times"),
+        };
+        right
+            .label(ui::small(count))
+            .on_hover_text("Enter in the search: the next one; Shift+Enter: the one before");
     }
     let button = Rect::from_center_size(row.center(), vec2(32.0, 32.0));
     if play_button(ui, button, open.player.playing()).clicked() {
@@ -532,6 +589,11 @@ fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
                 painter.rect_filled(bar, 1.0, color(name));
             }
         }
+        // Where the words are.
+        for (at, _) in found.iter().filter(|(_, source)| source == name) {
+            let mark = pos2(x(*at), lane.center().y);
+            painter.circle(mark, 3.5, ACCENT, Stroke::new(1.0, Color32::BLACK));
+        }
     }
     painter.vline(x(view.at), rect.y_range(), Stroke::new(2.0, ACCENT));
     if let Some(p) = response.interact_pointer_pos() {
@@ -544,7 +606,7 @@ fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
 /// What was said, or the text of the screen shown alone.
 fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
     ui.add_space(6.0);
-    let words = terms(&open.search.words);
+    let words = terms(&view.search.words);
     let mut to = None;
     egui::ScrollArea::vertical()
         .auto_shrink(false)

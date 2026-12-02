@@ -27,6 +27,8 @@ fn kept(size: Size) -> usize {
 }
 
 const TROUBLES: usize = 3;
+/// The next search: zero is none.
+static SEARCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub struct Loaded {
     pub day: Arc<Day>,
@@ -98,6 +100,8 @@ pub struct SearchState {
     pub range: Range,
     pub from: String,
     pub to: String,
+    /// Only this time, from and to, instead of the range: a scene.
+    pub within: Option<(u64, u64)>,
     /// What was last asked for.
     sent: Option<(String, Filter)>,
     id: u64,
@@ -112,6 +116,7 @@ impl Default for SearchState {
             range: Range::All,
             from: String::new(),
             to: String::new(),
+            within: None,
             sent: None,
             id: 0,
             waiting: false,
@@ -121,6 +126,15 @@ impl Default for SearchState {
 }
 
 impl SearchState {
+    /// Searches only within this time.
+    pub fn within(from: u64, to: u64, words: &str) -> Self {
+        Self {
+            words: words.to_owned(),
+            within: Some((from, to)),
+            ..Self::default()
+        }
+    }
+
     /// Asks again if what is wanted has changed.
     fn ask(&mut self, worker: &Worker) {
         let words = self.words.trim().to_owned();
@@ -132,7 +146,8 @@ impl SearchState {
         }
         let now = (words, self.filter());
         if self.sent.as_ref() != Some(&now) {
-            self.id += 1;
+            // One count for all searches: the answers are told apart by it.
+            self.id = SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.waiting = true;
             worker.ask(Ask::Search(self.id, now.0.clone(), now.1.clone()));
             self.sent = Some(now);
@@ -146,6 +161,9 @@ impl SearchState {
     }
 
     fn filter(&self) -> Filter {
+        if let Some((from, to)) = self.within {
+            return Filter { from, to };
+        }
         let start = |date: Date| times::bounds(date).0;
         let (from, to) = match self.range {
             Range::All => (0, 0),
@@ -214,8 +232,24 @@ impl Open {
         self.search.sent = None;
     }
 
+    /// The search of the scene, or else of all of them.
+    pub fn searching(&mut self) -> &mut SearchState {
+        match &mut self.view {
+            Some(view) => &mut view.search,
+            None => &mut self.search,
+        }
+    }
+
     fn search_if_changed(&mut self) {
-        self.search.ask(&self.worker);
+        if self.view.is_some() && self.search.waiting {
+            // The worker keeps the last search only: this one, again later.
+            self.search.stale();
+        }
+        let worker = &self.worker;
+        match &mut self.view {
+            Some(view) => view.search.ask(worker),
+            None => self.search.ask(worker),
+        }
     }
 
     fn take(&mut self, ctx: &egui::Context) -> Option<String> {
@@ -243,10 +277,18 @@ impl Open {
                     }
                     self.search.results = Some(results);
                 }
-                Answer::Results(..) => {}
+                Answer::Results(id, results) => {
+                    if let Some(view) = self.view.as_mut().filter(|v| v.search.id == id) {
+                        view.search.waiting = false;
+                        view.search.results = Some(results);
+                    }
+                }
                 Answer::Indexed => {
                     self.indexing = false;
                     self.search.stale();
+                    if let Some(view) = &mut self.view {
+                        view.search.stale();
+                    }
                 }
                 Answer::Trouble(what) => {
                     if !self.troubles.contains(&what) {
@@ -457,7 +499,7 @@ fn bar(open: &mut Open, ui: &mut Ui) -> bool {
             tuning.highlight();
         }
         thumbnails(open, &mut right);
-        if open.search.waiting || open.indexing {
+        if open.searching().waiting || open.indexing {
             right.spinner();
             if open.indexing {
                 right.weak("indexing");
@@ -489,8 +531,13 @@ fn icon(ui: &mut Ui, glyph: &str, what: &str) -> egui::Response {
 
 /// What to search for, with a cross that clears it.
 fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) {
-    let hint = "Search all scenes";
-    let words = &mut open.search.words;
+    let in_scene = open.view.is_some();
+    let hint = if in_scene {
+        "Search this scene"
+    } else {
+        "Search all scenes"
+    };
+    let words = &mut open.searching().words;
     let find = ui.put(
         rect,
         egui::TextEdit::singleline(words)
@@ -518,8 +565,15 @@ fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) {
             find.request_focus();
         }
     }
-    if find.changed() && open.view.is_some() {
-        close(open);
+    // Escape leaves the field only, not the scene.
+    if find.lost_focus() {
+        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    }
+    // In a scene, Enter goes to where the words are.
+    if in_scene && find.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        let back = ui.input(|i| i.modifiers.shift);
+        crate::scene::next_found(open, back);
+        find.request_focus();
     }
 }
 
