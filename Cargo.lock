@@ -5296,6 +5296,7 @@ dependencies = [
  "clap",
  "cpal",
  "eframe",
+ "egui",
  "epaint_default_fonts",
  "image",
  "jiff",

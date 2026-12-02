@@ -98,7 +98,6 @@ pub struct SearchState {
     pub range: Range,
     pub from: String,
     pub to: String,
-    pub without: HashSet<String>,
     /// What was last asked for.
     sent: Option<(String, Filter)>,
     id: u64,
@@ -113,7 +112,6 @@ impl Default for SearchState {
             range: Range::All,
             from: String::new(),
             to: String::new(),
-            without: HashSet::new(),
             sent: None,
             id: 0,
             waiting: false,
@@ -123,6 +121,30 @@ impl Default for SearchState {
 }
 
 impl SearchState {
+    /// Asks again if what is wanted has changed.
+    fn ask(&mut self, worker: &Worker) {
+        let words = self.words.trim().to_owned();
+        if words.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+            self.results = None;
+            self.waiting = false;
+            self.sent = None;
+            return;
+        }
+        let now = (words, self.filter());
+        if self.sent.as_ref() != Some(&now) {
+            self.id += 1;
+            self.waiting = true;
+            worker.ask(Ask::Search(self.id, now.0.clone(), now.1.clone()));
+            self.sent = Some(now);
+        }
+    }
+
+    /// To be asked again.
+    fn stale(&mut self) {
+        self.sent = None;
+        self.waiting = false;
+    }
+
     fn filter(&self) -> Filter {
         let start = |date: Date| times::bounds(date).0;
         let (from, to) = match self.range {
@@ -139,9 +161,7 @@ impl SearchState {
                     .map_or(0, |d: Date| times::bounds(d).1),
             ),
         };
-        let mut without: Vec<String> = self.without.iter().cloned().collect();
-        without.sort();
-        Filter { from, to, without }
+        Filter { from, to }
     }
 }
 
@@ -171,20 +191,6 @@ impl Open {
         }
     }
 
-    /// Screens and tracks seen so far.
-    pub fn sources(&self) -> Vec<String> {
-        let mut all: Vec<String> = self
-            .days
-            .values()
-            .flat_map(|d| &d.scenes)
-            .flat_map(|s| s.screens.iter().chain(&s.tracks))
-            .cloned()
-            .collect();
-        all.sort();
-        all.dedup();
-        all
-    }
-
     /// Screens seen so far.
     fn screens(&self) -> Vec<String> {
         let mut all: Vec<String> = self
@@ -209,21 +215,7 @@ impl Open {
     }
 
     fn search_if_changed(&mut self) {
-        let words = self.search.words.trim().to_owned();
-        if words.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
-            self.search.results = None;
-            self.search.waiting = false;
-            self.search.sent = None;
-            return;
-        }
-        let now = (words, self.search.filter());
-        if self.search.sent.as_ref() != Some(&now) {
-            self.search.id += 1;
-            self.search.waiting = true;
-            self.worker
-                .ask(Ask::Search(self.search.id, now.0.clone(), now.1.clone()));
-            self.search.sent = Some(now);
-        }
+        self.search.ask(&self.worker);
     }
 
     fn take(&mut self, ctx: &egui::Context) -> Option<String> {
@@ -254,7 +246,7 @@ impl Open {
                 Answer::Results(..) => {}
                 Answer::Indexed => {
                     self.indexing = false;
-                    self.search.sent = None;
+                    self.search.stale();
                 }
                 Answer::Trouble(what) => {
                     if !self.troubles.contains(&what) {
@@ -437,40 +429,47 @@ fn bar(open: &mut Open, ui: &mut Ui) -> bool {
     let mut lock = false;
     egui::Panel::top("bar").show(ui, |ui| {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if open.view.is_some() && ui.button("< Back").clicked() {
+        let row = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 26.0));
+        ui.allocate_rect(row, egui::Sense::hover());
+        let part =
+            |ui: &mut Ui, layout| ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
+        let center = egui::Layout::left_to_right(egui::Align::Center);
+
+        let mut left = part(ui, center);
+        if open.view.is_some() {
+            if icon(&mut left, "⬅", "Back to all scenes (Esc)").clicked() {
                 close(open);
             }
-            let find = ui.add(
-                egui::TextEdit::singleline(&mut open.search.words)
-                    .hint_text("Search what was seen and said")
-                    .desired_width(380.0),
-            );
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
-                find.request_focus();
+        } else {
+            filters(open, &mut left);
+        }
+
+        let mut right = part(ui, egui::Layout::right_to_left(egui::Align::Center));
+        lock = icon(&mut right, "🔒", "Lock").clicked();
+        if icon(&mut right, "🔄", "Look for what is new").clicked() {
+            open.refresh();
+        }
+        let tuning = icon(&mut right, "✂", "How scenes are cut");
+        if tuning.clicked() {
+            open.tuning = !open.tuning;
+        }
+        if open.tuning {
+            tuning.highlight();
+        }
+        thumbnails(open, &mut right);
+        if open.search.waiting || open.indexing {
+            right.spinner();
+            if open.indexing {
+                right.weak("indexing");
             }
-            if find.changed() && open.view.is_some() {
-                close(open);
-            }
-            if !open.search.words.is_empty() && ui.button("Clear").clicked() {
-                open.search.words.clear();
-            }
-            filters(open, ui);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                lock = ui.button("Lock").clicked();
-                if ui.button("Refresh").clicked() {
-                    open.refresh();
-                }
-                ui.toggle_value(&mut open.tuning, "Scenes");
-                thumbnails(open, ui);
-                if open.search.waiting || open.indexing {
-                    ui.spinner();
-                    if open.indexing {
-                        ui.weak("indexing");
-                    }
-                }
-            });
-        });
+        }
+
+        let width = (row.width() * 0.4).clamp(160.0, 420.0);
+        let field = Rect::from_center_size(row.center(), egui::vec2(width, row.height()));
+        let mut middle = part(ui, center);
+        middle.set_clip_rect(field.intersect(ui.clip_rect()));
+        search_field(open, &mut middle, field);
+
         if open.tuning {
             tune(open, ui);
         }
@@ -482,13 +481,54 @@ fn bar(open: &mut Open, ui: &mut Ui) -> bool {
     lock
 }
 
+/// A button with only an icon.
+fn icon(ui: &mut Ui, glyph: &str, what: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(glyph).size(16.0)).min_size(egui::vec2(28.0, 24.0)))
+        .on_hover_text(what)
+}
+
+/// What to search for, with a cross that clears it.
+fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) {
+    let hint = "Search all scenes";
+    let words = &mut open.search.words;
+    let find = ui.put(
+        rect,
+        egui::TextEdit::singleline(words)
+            .hint_text(hint)
+            .margin(egui::Margin {
+                left: 6,
+                right: 26,
+                top: 4,
+                bottom: 4,
+            }),
+    );
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+        find.request_focus();
+    }
+    if !words.is_empty() {
+        let cross = Rect::from_center_size(
+            egui::pos2(rect.right() - 13.0, rect.center().y),
+            egui::vec2(20.0, 20.0),
+        );
+        let clear = ui
+            .put(cross, egui::Button::new("🗙").frame(false))
+            .on_hover_text("Clear");
+        if clear.clicked() {
+            words.clear();
+            find.request_focus();
+        }
+    }
+    if find.changed() && open.view.is_some() {
+        close(open);
+    }
+}
+
 pub fn close(open: &mut Open) {
     open.player.stop();
     open.view = None;
 }
 
 fn filters(open: &mut Open, ui: &mut Ui) {
-    let sources = open.sources();
     let search = &mut open.search;
     let name = |range| match range {
         Range::All => "Any time",
@@ -525,33 +565,14 @@ fn filters(open: &mut Open, ui: &mut Ui) {
             ui.add(edit);
         }
     }
-    let label = if search.without.is_empty() {
-        "All sources".to_owned()
-    } else {
-        format!("{} sources off", search.without.len())
-    };
-    ui.menu_button(label, |ui| {
-        for source in sources {
-            let mut on = !search.without.contains(&source);
-            if ui.checkbox(&mut on, &source).changed() {
-                if on {
-                    search.without.remove(&source);
-                } else {
-                    search.without.insert(source);
-                }
-            }
-        }
-    });
 }
 
 /// Which screens the cards show.
 fn thumbnails(open: &mut Open, ui: &mut Ui) {
     let screens = open.screens();
-    // Always as wide: the menu must not move while it is used.
-    let label = "Thumbnails";
     let before = open.prefs.clone();
     // Stays open for more than one click.
-    egui::containers::menu::MenuButton::new(label)
+    egui::containers::menu::MenuButton::new(RichText::new("🖼").size(16.0))
         .config(
             egui::containers::menu::MenuConfig::new()
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),

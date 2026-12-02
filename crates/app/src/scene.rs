@@ -147,7 +147,7 @@ fn fetch(open: &mut Open, view: &View, day: &Day) {
     for sound in &day.sounds {
         // The longest piece lasts 30 seconds.
         let near = sound.unix_ms + 30_000 > view.at && sound.unix_ms < view.at + AHEAD;
-        if near && !open.search.without.contains(&sound.track) {
+        if near {
             if let Some(id) = open.player.want(sound.unix_ms, &sound.track) {
                 open.worker
                     .ask(crate::worker::Ask::Sound(id, sound.found.clone()));
@@ -411,7 +411,7 @@ pub fn skeleton(
 }
 
 /// The words searched for, as the index takes them apart.
-fn terms(words: &str) -> Vec<String> {
+pub fn terms(words: &str) -> Vec<String> {
     words
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -425,36 +425,67 @@ fn has(text: &str, words: &[String]) -> bool {
         .any(|w| words.iter().any(|t| w.starts_with(t.as_str())))
 }
 
+/// Round, with a triangle to play and two bars to pause.
+fn play_button(ui: &mut Ui, rect: Rect, playing: bool) -> egui::Response {
+    let what = if playing { "Pause" } else { "Play" };
+    let response = ui
+        .interact(rect, ui.scope_id().with("play"), Sense::click())
+        .on_hover_text(format!("{what} (Space)"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, what));
+    let painter = ui.painter();
+    let (fill, ink) = if response.hovered() {
+        (ACCENT, Color32::BLACK)
+    } else {
+        (Color32::from_gray(70), Color32::from_gray(235))
+    };
+    let c = rect.center();
+    painter.circle_filled(c, rect.width() / 2.0, fill);
+    if playing {
+        for dx in [-4.0, 4.0] {
+            let bar = Rect::from_center_size(c + vec2(dx, 0.0), vec2(4.0, 13.0));
+            painter.rect_filled(bar, 1.0, ink);
+        }
+    } else {
+        // A little right of the middle: it looks centred so.
+        let points = vec![
+            c + vec2(-4.0, -7.5),
+            c + vec2(-4.0, 7.5),
+            c + vec2(8.0, 0.0),
+        ];
+        painter.add(egui::Shape::convex_polygon(points, ink, Stroke::NONE));
+    }
+    response
+}
+
 /// Time from left to right: pictures of each screen, and voices.
 fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
     ui.add_space(6.0);
-    let mut back = false;
-    ui.horizontal(|ui| {
-        let label = if open.player.playing() {
-            "Pause"
-        } else {
-            "Play"
-        };
-        if ui.button(label).clicked() {
-            toggle(open, view);
-        }
-        ui.monospace(times::seconds(view.at));
-        ui.label(ui::small(format!(
-            "{}, {} to {}",
-            times::title(view.date),
-            times::clock(view.scene.start),
-            times::clock(view.scene.end)
-        )));
-        if let Some(name) = &view.alone {
-            back = ui.button(format!("{name}: show all screens")).clicked();
-        }
-        if let Some(problem) = &view.problem {
-            ui.colored_label(ui.visuals().warn_fg_color, problem);
-        }
-    });
-    if back {
-        view.alone = None;
+    let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 36.0));
+    ui.allocate_rect(row, Sense::hover());
+    let part =
+        |ui: &mut Ui, layout| ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
+    let mut left = part(ui, egui::Layout::left_to_right(egui::Align::Center));
+    left.monospace(times::seconds(view.at));
+    left.label(ui::small(format!(
+        "{}, {} to {}",
+        times::title(view.date),
+        times::clock(view.scene.start),
+        times::clock(view.scene.end)
+    )));
+    if let Some(problem) = &view.problem {
+        left.colored_label(left.visuals().warn_fg_color, problem);
     }
+    let mut right = part(ui, egui::Layout::right_to_left(egui::Align::Center));
+    if let Some(name) = view.alone.clone() {
+        if right.button(format!("{name}: show all screens")).clicked() {
+            view.alone = None;
+        }
+    }
+    let button = Rect::from_center_size(row.center(), vec2(32.0, 32.0));
+    if play_button(ui, button, open.player.playing()).clicked() {
+        toggle(open, view);
+    }
+    ui.add_space(4.0);
     let scene = view.scene.clone();
     let rows = scene.screens.len() + scene.tracks.len();
     let size = vec2(ui.available_width(), rows as f32 * LANE + 6.0);
@@ -550,12 +581,22 @@ fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
             if !any {
                 ui.weak("Nothing said");
             }
-            let name = view.alone.as_ref().or(view.scene.screens.first());
-            let page =
-                name.and_then(|n| day.page_at(n, view.at, view.scene.start.saturating_sub(SINCE)));
-            if let (Some(name), Some(page)) = (name, page) {
+            // The screen shown alone, or each of those together.
+            let names: Vec<String> = match &view.alone {
+                Some(name) => vec![name.clone()],
+                None => placed(day, &view.scene, view.at)
+                    .into_iter()
+                    .map(|p| p.name)
+                    .collect(),
+            };
+            let since = view.scene.start.saturating_sub(SINCE);
+            for name in names {
+                let Some(page) = day.page_at(&name, view.at, since) else {
+                    continue;
+                };
                 ui.separator();
                 egui::CollapsingHeader::new(format!("Text on {name}"))
+                    .id_salt(("text on", &name))
                     .default_open(view.alone.is_some())
                     .show(ui, |ui| {
                         for line in &page.lines {

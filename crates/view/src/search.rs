@@ -12,8 +12,6 @@ pub struct Filter {
     pub from: u64,
     /// Zero: no end.
     pub to: u64,
-    /// Screens and tracks to leave out.
-    pub without: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,7 +42,6 @@ pub fn spans(index: &Index, words: &str, filter: &Filter) -> Outcome<Vec<Match>>
         out.extend(
             spans
                 .into_iter()
-                .filter(|s| !filter.without.contains(&s.source))
                 .map(|s: Span| Match {
                     source: s.source,
                     first: s.first,

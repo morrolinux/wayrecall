@@ -9,6 +9,8 @@ description = "Looks through what was recorded. Captures nothing."
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 cpal = "0.18"
+# The emoji fonts give the icons.
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 jiff = "0.2"

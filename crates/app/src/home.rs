@@ -209,14 +209,12 @@ fn card(
     painter.rect_filled(rect, 6.0, ui.visuals().faint_bg_color);
     painter.rect_filled(picture, 6.0, Color32::from_gray(12));
 
-    // The best match: on a screen, if there is one.
-    let best = hit.and_then(|h| {
-        h.matches
-            .iter()
-            .find(|m| scene.screens.contains(&m.source))
-            .or(h.matches.first())
-    });
-    let on_screen = best.filter(|m| scene.screens.contains(&m.source));
+    // The best match: on a screen that is shown, if there is one.
+    let shown = |m: &&wayrecall_view::Match| {
+        scene.screens.contains(&m.source) && open.prefs.shows(&m.source)
+    };
+    let best = hit.and_then(|h| h.matches.iter().find(shown).or(h.matches.first()));
+    let on_screen = best.filter(shown);
     let mut at = match best {
         Some(m) => m.first.clamp(scene.start, scene.end - 1),
         None => scene
@@ -293,7 +291,12 @@ fn card(
         FontId::proportional(13.0),
         ui.visuals().strong_text_color(),
     );
-    let line = match hit {
+    let font = FontId::proportional(12.0);
+    let mut job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 16.0),
+        ..Default::default()
+    };
+    match hit {
         Some(h) => {
             let seen = h
                 .matches
@@ -301,23 +304,33 @@ fn card(
                 .filter(|m| scene.screens.contains(&m.source))
                 .count();
             let heard = h.matches.len() - seen;
-            let counts = match (seen, heard) {
-                (s, 0) => format!("seen {s}x"),
-                (0, h) => format!("said {h}x"),
-                (s, h) => format!("seen {s}x, said {h}x"),
-            };
-            format!("{counts}: {}", quote.unwrap_or_default())
+            let plain = Color32::from_gray(200);
+            let mut counts = String::new();
+            for (glyph, n) in [("🖵", seen), ("🎤", heard)] {
+                if n > 0 {
+                    counts += &format!("{glyph} {n}  ");
+                }
+            }
+            job.append(
+                &counts,
+                0.0,
+                format(&font, ui.visuals().strong_text_color()),
+            );
+            let words = crate::scene::terms(&open.search.words);
+            let quote = quote.unwrap_or_default();
+            let near = near_mark(&quote, &words);
+            if near.len() < quote.len() {
+                job.append("…", 0.0, format(&font, plain));
+            }
+            marked(&mut job, near, &words, &font, plain);
         }
-        None => scene.screens.join(" "),
-    };
-    let galley = painter.layout_job(egui::text::LayoutJob {
-        wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 16.0),
-        ..egui::text::LayoutJob::simple_singleline(
-            line,
-            FontId::proportional(12.0),
-            ui.visuals().weak_text_color(),
-        )
-    });
+        None => job.append(
+            &scene.screens.join(" "),
+            0.0,
+            format(&font, ui.visuals().weak_text_color()),
+        ),
+    }
+    let galley = painter.layout_job(job);
     painter.galley(below + vec2(0.0, 19.0), galley, Color32::GRAY);
     if response.hovered() {
         painter.rect_stroke(
@@ -447,5 +460,104 @@ fn scrubber(open: &mut Open, ui: &mut Ui) {
             .iter()
             .copied()
             .min_by(|a, b| (y(*a) - p.y).abs().total_cmp(&(y(*b) - p.y).abs()));
+    }
+}
+
+fn format(font: &FontId, color: Color32) -> egui::TextFormat {
+    egui::TextFormat::simple(font.clone(), color)
+}
+
+/// Where in the text a word begins with one of the words searched for, and
+/// how long that part is, in bytes.
+fn marks(text: &str, words: &[String]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    let ends = text.char_indices().map(Some).chain([None]);
+    for next in ends {
+        let alnum = next.is_some_and(|(_, c)| c.is_alphanumeric());
+        match (start, next) {
+            (None, Some((at, _))) if alnum => start = Some(at),
+            (Some(from), _) if !alnum => {
+                let to = next.map_or(text.len(), |(at, _)| at);
+                let word = &text[from..to];
+                let lower = word.to_lowercase();
+                let longest = words
+                    .iter()
+                    .filter(|w| lower.starts_with(w.as_str()))
+                    .map(|w| w.chars().count())
+                    .max();
+                if let Some(n) = longest {
+                    let length = word.char_indices().nth(n).map_or(word.len(), |(i, _)| i);
+                    out.push((from, length));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The text from a little before the first mark: it must not be cut off.
+fn near_mark<'a>(text: &'a str, words: &[String]) -> &'a str {
+    const BEFORE: usize = 12;
+    let Some((at, _)) = marks(text, words).first().copied() else {
+        return text;
+    };
+    let chars: Vec<usize> = text[..at].char_indices().map(|(i, _)| i).collect();
+    if chars.len() <= BEFORE {
+        return text;
+    }
+    // From the start of a word, if there is one near.
+    let from = chars[chars.len() - BEFORE];
+    let from = text[from..at]
+        .find(' ')
+        .map_or(from, |space| from + space + 1);
+    &text[from..]
+}
+
+/// The text, with the words searched for standing out.
+fn marked(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    words: &[String],
+    font: &FontId,
+    plain: Color32,
+) {
+    let mut done = 0;
+    for (from, length) in marks(text, words) {
+        job.append(&text[done..from], 0.0, format(font, plain));
+        job.append(&text[from..from + length], 0.0, format(font, ACCENT));
+        done = from + length;
+    }
+    job.append(&text[done..], 0.0, format(font, plain));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_where_words_begin() {
+        let words = vec!["19gb".to_owned(), "vr".to_owned()];
+        let text = "19GB di VRAM, non 219GB";
+        let found: Vec<&str> = marks(text, &words)
+            .into_iter()
+            .map(|(at, n)| &text[at..at + n])
+            .collect();
+        assert_eq!(found, ["19GB", "VR"]);
+        assert!(marks("più è", &["è".to_owned()]).len() == 1);
+    }
+
+    #[test]
+    fn starts_near_the_mark() {
+        let words = vec!["mini".to_owned()];
+        let text = "una frase piuttosto lunga prima di un Mini";
+        let near = near_mark(text, &words);
+        assert!(
+            near.starts_with("di un") || near.starts_with("prima"),
+            "{near}"
+        );
+        assert_eq!(near_mark("un Mini", &words), "un Mini");
     }
 }
