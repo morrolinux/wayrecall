@@ -1,5 +1,6 @@
 mod archive;
 mod audio;
+mod bench;
 mod capture;
 mod dedup;
 mod listening;
@@ -54,6 +55,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// For dev/bench/video.py: time the archive's JPEG encoding of PNG files.
+    #[command(hide = true)]
+    BenchJpeg {
+        #[arg(long, default_value_t = 85)]
+        quality: u8,
+        files: Vec<PathBuf>,
+    },
     /// Show which capture methods this compositor offers.
     Probe,
     /// Create the encrypted archive and show its passphrase.
@@ -157,6 +165,10 @@ struct Options {
     /// the archive.
     #[arg(long, value_name = "DIR", conflicts_with = "dry_run")]
     debug_plain: Option<PathBuf>,
+    /// For dev/bench/video.py: with --debug-plain, also lossless PNG and what
+    /// the archive would keep.
+    #[arg(long, hide = true, requires = "debug_plain")]
+    debug_bench: bool,
     /// Do not read the text on the screen: what is recorded cannot be searched.
     /// As in `settings` by default, which is to read it.
     #[arg(long)]
@@ -243,6 +255,7 @@ fn command() -> Result<()> {
         Command::Verify { unlock, deep } => archive::verify(location, &unlock, deep),
         Command::Service { action } => service::run(&action, location),
         Command::Retention { change } => archive::retention(location, &change),
+        Command::BenchJpeg { quality, files } => bench::jpeg_times(quality, &files),
         Command::Settings { change } => archive::settings(location, &change),
         Command::Audio { state } => audio::switch(state == archive::OnOff::On),
         Command::Speech { action } => speech_model::run(&action),
@@ -253,7 +266,7 @@ fn command() -> Result<()> {
 /// Where pictures go.
 enum Sink {
     Nowhere,
-    Plain(PathBuf),
+    Plain(PathBuf, Option<Box<bench::Bench>>),
     Archive(Box<ArchiveSink>),
 }
 
@@ -525,7 +538,11 @@ impl Sink {
                 .mode(0o700)
                 .create(dir)?;
             eprintln!("writing NOT encrypted files to {}", dir.display());
-            return Ok(Self::Plain(dir.clone()));
+            let bench = options
+                .debug_bench
+                .then(|| bench::Bench::new(dir).map(Box::new))
+                .transpose()?;
+            return Ok(Self::Plain(dir.clone(), bench));
         }
         // Without an archive, or with another recorder at work, trying again
         // would not help.
@@ -582,16 +599,21 @@ impl Sink {
         if let Self::Archive(archive) = self {
             return archive.save(unix_ms, output, image, quality);
         }
+        if let Self::Plain(_, Some(bench)) = self {
+            return bench.save(unix_ms, output, image, quality);
+        }
         let jpeg = encode(image, quality)?;
-        if let Self::Plain(dir) = self {
+        if let Self::Plain(dir, _) = self {
             write_private(dir, &format!("{unix_ms}-{}.jpg", file_safe(output)), &jpeg)?;
         }
         Ok(format!("{} KiB", jpeg.len() / 1024))
     }
 
     fn paused(&mut self) {
-        if let Self::Archive(archive) = self {
-            archive.paused();
+        match self {
+            Self::Archive(archive) => archive.paused(),
+            Self::Plain(_, Some(bench)) => bench.reset(),
+            _ => {}
         }
     }
 
