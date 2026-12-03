@@ -6,6 +6,6 @@ RUN dnf -y --setopt=install_weak_deps=False install \
       pipewire-devel dbus-daemon \
       sway grim foot python3-pillow swaybg xdg-desktop-portal xdg-desktop-portal-wlr \
       pipewire wireplumber procps-ng mesa-dri-drivers age dejavu-sans-mono-fonts glibc-langpack-en \
-      cmake opus-tools pipewire-utils python3-dbusmock \
+      cmake nasm meson ninja-build perl opus-tools pipewire-utils python3-dbusmock \
       alsa-lib-devel mesa-libEGL mesa-libGL libxkbcommon-devel wtype wl-clipboard jq \
   && setcap -r /usr/bin/sway && dnf clean all

@@ -30,7 +30,7 @@ zeroize = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [workspace]
-members = ["crates/core", "crates/ocr", "crates/index", "crates/onnx", "crates/audio", "crates/speech", "crates/view", "crates/app"]
+members = ["crates/core", "crates/ocr", "crates/index", "crates/onnx", "crates/audio", "crates/speech", "crates/view", "crates/app", "crates/video"]
 
 # Argon2 is unusably slow without optimisation.
 [profile.dev.package."*"]

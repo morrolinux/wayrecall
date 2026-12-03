@@ -1,0 +1,17 @@
+[package]
+name = "wayrecall-video"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Screens as AV1 video: SVT-AV1 to encode, dav1d to decode, both built here"
+
+[dependencies]
+anyhow = "1"
+
+[build-dependencies]
+bindgen = "0.72"
+cmake = "0.1"
+sha2 = "0.10"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

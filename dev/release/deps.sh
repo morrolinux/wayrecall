@@ -8,7 +8,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
   ca-certificates curl git file binutils xz-utils \
-  build-essential pkg-config cmake perl make clang libclang-dev \
+  build-essential pkg-config cmake perl make clang libclang-dev nasm meson ninja-build \
   libpipewire-0.3-dev libasound2-dev libxkbcommon-dev libwayland-dev
 rm -rf /var/lib/apt/lists/*
 if ! command -v cargo >/dev/null; then
