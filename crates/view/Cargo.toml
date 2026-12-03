@@ -9,6 +9,8 @@ description = "What was recorded as scenes, with no user interface"
 anyhow = "1"
 wayrecall-core = { path = "../core" }
 wayrecall-index = { path = "../index" }
+wayrecall-video = { path = "../video" }
 
 [dev-dependencies]
+zeroize = "1"
 tempfile = "3"

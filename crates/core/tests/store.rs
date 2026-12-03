@@ -74,6 +74,7 @@ fn add(r: &mut Recorder, unix_ms: u64, text: &str) {
         unix_ms,
         media: "text/plain".into(),
         source: "eDP-1".into(),
+        key: false,
     };
     r.record(Level::Text, info, text.as_bytes()).unwrap();
 }
@@ -283,6 +284,7 @@ fn add_level(r: &mut Recorder, level: Level, unix_ms: u64, text: &str) {
         unix_ms,
         media: "text/plain".into(),
         source: "eDP-1".into(),
+        key: false,
     };
     r.record(level, info, text.as_bytes()).unwrap();
 }
@@ -381,6 +383,7 @@ fn late_text_does_not_scatter() {
         unix_ms: slot + 2 * MIN,
         media: "text/plain".into(),
         source: "s".into(),
+        key: false,
     };
     r.record(Level::Full, info, b"x").unwrap();
     r.tick(slot + SLOT).unwrap();

@@ -57,6 +57,7 @@ impl Case {
             unix_ms,
             media: text::MEDIA.into(),
             source: source.into(),
+            key: false,
         };
         let data = text::encode(lines).unwrap();
         let recorder = self.recorder.as_mut().unwrap();
@@ -71,6 +72,7 @@ impl Case {
             unix_ms,
             media: speech::MEDIA.into(),
             source: source.into(),
+            key: false,
         };
         let data = speech::encode(vec![Utterance {
             unix_ms,

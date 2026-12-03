@@ -26,6 +26,14 @@ pub struct Info {
     pub media: String,
     /// Screen or audio track.
     pub source: String,
+    /// Video: decodable on its own. The other pictures of a screen need
+    /// those before them in the same pack, back to the last key one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub key: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 #[derive(Debug)]
@@ -55,4 +63,44 @@ pub(crate) fn decode(plain: &[u8]) -> Result<(Header, Record)> {
         data: Zeroizing::new(data.to_vec()),
     };
     Ok((header, record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(key: bool) -> Header {
+        Header {
+            pack: Id([7; 16]),
+            seq: 3,
+            info: Info {
+                unix_ms: 1_796_119_200_000,
+                media: "video/av1".into(),
+                source: "DP-1".into(),
+                key,
+            },
+        }
+    }
+
+    #[test]
+    fn key_round_trips_and_is_left_out_when_false() {
+        for key in [false, true] {
+            let plain = encode(&header(key), b"packet").unwrap();
+            let (back, record) = decode(&plain).unwrap();
+            assert_eq!(back, header(key));
+            assert_eq!(&record.data[..], b"packet");
+            let json = String::from_utf8_lossy(&plain);
+            assert_eq!(json.contains("\"key\""), key, "{json}");
+        }
+    }
+
+    #[test]
+    fn records_from_before_video_still_read() {
+        let head = br#"{"pack":"07070707070707070707070707070707","seq":3,"info":{"unix_ms":1,"media":"image/jpeg","source":"DP-1"}}"#;
+        let mut plain = (head.len() as u32).to_le_bytes().to_vec();
+        plain.extend_from_slice(head);
+        plain.extend_from_slice(b"jpeg");
+        let (header, _) = decode(&plain).unwrap();
+        assert!(!header.info.key);
+    }
 }

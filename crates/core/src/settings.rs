@@ -15,6 +15,26 @@ pub enum AudioSource {
     System,
 }
 
+/// How the full pictures of the screens are stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+    /// One AV1 video a screen and pack: a fifth of the space.
+    #[default]
+    Av1,
+    /// One JPEG a picture: colour a little sharper, five times the space.
+    Jpeg,
+}
+
+impl Codec {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Av1 => "av1",
+            Self::Jpeg => "jpeg",
+        }
+    }
+}
+
 /// Seconds between screenshots: no less, and no more.
 pub const INTERVAL: std::ops::RangeInclusive<f64> = 0.25..=600.0;
 
@@ -33,6 +53,9 @@ pub struct Settings {
     /// Whether the text on the screen is read, to be searched.
     #[serde(default = "yes")]
     pub ocr: bool,
+    /// How full pictures are stored. Reduced ones are JPEG in any case.
+    #[serde(default)]
+    pub codec: Codec,
     /// JPEG quality, 1 to 100.
     #[serde(default = "quality")]
     pub quality: u8,
@@ -64,6 +87,7 @@ impl Default for Settings {
             screens: Vec::new(),
             interval_seconds: interval(),
             ocr: true,
+            codec: Codec::default(),
             quality: quality(),
             audio: Vec::new(),
             transcription: true,

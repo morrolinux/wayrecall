@@ -5318,6 +5318,7 @@ dependencies = [
  "wayrecall-index",
  "wayrecall-ocr",
  "wayrecall-speech",
+ "wayrecall-video",
  "wayrecall-view",
  "zeroize",
 ]
@@ -5433,6 +5434,8 @@ dependencies = [
  "tempfile",
  "wayrecall-core",
  "wayrecall-index",
+ "wayrecall-video",
+ "zeroize",
 ]
 
 [[package]]

@@ -4,6 +4,7 @@
 mod catalog;
 mod cut;
 mod search;
+pub mod video;
 
 pub use catalog::{Catalog, Day, Page, Said, Shot, Sound};
 pub use cut::{cut, Params, Scene};

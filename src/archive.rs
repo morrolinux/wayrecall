@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
+use image::ImageEncoder;
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use wayrecall_core::account::Account;
 use wayrecall_core::manifest::Entry;
 use wayrecall_core::pack::Level;
-use wayrecall_core::settings::{AudioSource, Settings};
+use wayrecall_core::settings::{AudioSource, Codec, Settings};
 use wayrecall_core::speech;
 use wayrecall_core::store::{Found, NewStore, Problem, Reader, Recorder, Store};
 use wayrecall_index::{Hit, Index};
@@ -102,6 +103,10 @@ pub struct SettingsChange {
     /// Read the text on the screen, to search it.
     #[arg(long, value_enum)]
     pub ocr: Option<OnOff>,
+    /// How full pictures are stored: av1 (video, a fifth of the space) or
+    /// jpeg (one picture each).
+    #[arg(long, value_name = "CODEC")]
+    pub codec: Option<String>,
     /// JPEG quality, 1 to 100.
     #[arg(long)]
     pub quality: Option<u8>,
@@ -120,6 +125,7 @@ impl SettingsChange {
             || !self.screens.is_empty()
             || self.interval.is_some()
             || self.ocr.is_some()
+            || self.codec.is_some()
             || self.quality.is_some()
             || !self.audio.is_empty()
             || self.transcription.is_some()
@@ -144,6 +150,13 @@ impl SettingsChange {
         }
         if let Some(ocr) = self.ocr {
             settings.ocr = ocr == OnOff::On;
+        }
+        if let Some(codec) = &self.codec {
+            settings.codec = match codec.as_str() {
+                "av1" => Codec::Av1,
+                "jpeg" => Codec::Jpeg,
+                _ => bail!("{codec}: the codecs are av1 and jpeg"),
+            };
         }
         if let Some(quality) = self.quality {
             settings.quality = quality;
@@ -194,6 +207,7 @@ pub fn settings(location: &Location, change: &SettingsChange) -> Result<()> {
     }
     println!("interval: {} seconds", settings.interval_seconds);
     println!("ocr: {}", on(settings.ocr));
+    println!("codec: {}", settings.codec.name());
     println!("quality: {}", settings.quality);
     let audio: Vec<_> = settings
         .audio
@@ -592,6 +606,14 @@ fn export_hits(reader: &Reader, hits: &[Hit], out: &Path) -> Result<()> {
             );
         }
         for f in wanted {
+            if f.info.media == wayrecall_view::video::MEDIA {
+                let mut problems = Vec::new();
+                saved += export_video(reader, std::slice::from_ref(f), out, &mut problems)?;
+                for p in problems {
+                    eprintln!("{}: {}", local(hit.first)?.strftime("%F %T"), p.what);
+                }
+                continue;
+            }
             match file_name(f).and_then(|name| Ok((name, reader.read(f)?))) {
                 Ok((name, record)) => {
                     crate::write_private(out, &name, &record.data)?;
@@ -620,6 +642,10 @@ pub fn export(location: &Location, unlock: &Unlock, period: &Period, out: &Path)
         .mode(0o700)
         .create(out)?;
     let mut saved = 0;
+    let (video, found): (Vec<Found>, Vec<Found>) = found
+        .into_iter()
+        .partition(|f| f.info.media == wayrecall_view::video::MEDIA);
+    saved += export_video(&reader, &video, out, &mut problems)?;
     for f in &found {
         match reader.read(f) {
             Ok(record) => {
@@ -658,6 +684,67 @@ pub fn export(location: &Location, unlock: &Unlock, period: &Period, out: &Path)
     Ok(())
 }
 
+/// Each picture as PNG. Decoding starts at the key picture of its pack,
+/// which may be before the period asked for.
+fn export_video(
+    reader: &Reader,
+    video: &[Found],
+    out: &Path,
+    problems: &mut Vec<Problem>,
+) -> Result<usize> {
+    let mut saved = 0;
+    let mut done: Vec<&Entry> = Vec::new();
+    for f in video {
+        if done.iter().any(|e| e.pack == f.entry.pack) {
+            continue;
+        }
+        done.push(&f.entry);
+        let records = match reader.read_pack(&f.entry) {
+            Ok(records) => records,
+            Err(e) => {
+                problems.push(Problem {
+                    entry: f.entry.clone(),
+                    what: format!("{e:#}"),
+                });
+                continue;
+            }
+        };
+        let mut failed = None;
+        wayrecall_view::video::each_picture(&records, |info, rgb| {
+            let Some(wanted) = video.iter().find(|w| {
+                w.entry.pack == f.entry.pack
+                    && w.info.unix_ms == info.unix_ms
+                    && w.info.source == info.source
+            }) else {
+                return;
+            };
+            let written = rgb.and_then(|rgb| {
+                let mut png = Vec::new();
+                image::codecs::png::PngEncoder::new(&mut png).write_image(
+                    &rgb.data,
+                    rgb.width,
+                    rgb.height,
+                    image::ExtendedColorType::Rgb8,
+                )?;
+                crate::write_private(out, &file_name(wanted)?, &png)
+            });
+            match written {
+                Ok(()) => saved += 1,
+                Err(e) => {
+                    failed.get_or_insert_with(|| format!("{e:#}"));
+                }
+            }
+        });
+        if let Some(what) = failed {
+            problems.push(Problem {
+                entry: f.entry.clone(),
+                what,
+            });
+        }
+    }
+    Ok(saved)
+}
+
 fn plain_text(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = String::new();
     for line in wayrecall_core::text::decode(data)? {
@@ -682,6 +769,7 @@ fn plain_speech(data: &[u8]) -> Result<Vec<u8>> {
 fn file_name(f: &Found) -> Result<String> {
     let extension = match f.info.media.as_str() {
         "image/jpeg" => "jpg",
+        wayrecall_view::video::MEDIA => "png",
         "text/plain" | wayrecall_core::text::MEDIA | speech::MEDIA => "txt",
         wayrecall_audio::MEDIA => "ogg",
         wayrecall_core::event::MEDIA => "json",

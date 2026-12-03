@@ -103,6 +103,7 @@ fn write_vector() {
             unix_ms: T + i as u64 * 5000,
             media: "text/plain".into(),
             source: "eDP-1".into(),
+            key: false,
         };
         w.append(info, text.as_bytes()).unwrap();
     }

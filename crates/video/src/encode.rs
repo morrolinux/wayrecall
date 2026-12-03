@@ -131,25 +131,20 @@ impl Encoder {
 
     /// The first picture is always a key one.
     pub fn encode(&mut self, picture: &Rgb, key: bool) -> Result<Packet> {
+        self.encode_rgb(&picture.data, picture.width, picture.height, key)
+    }
+
+    /// The same, from packed 8-bit RGB rows of `width` pixels.
+    pub fn encode_rgb(&mut self, rgb: &[u8], width: u32, height: u32, key: bool) -> Result<Packet> {
         ensure!(
-            coded_size(picture.width, picture.height) == (self.width, self.height),
-            "a {}x{} picture to a {}x{} video",
-            picture.width,
-            picture.height,
+            coded_size(width, height) == (self.width, self.height),
+            "a {width}x{height} picture to a {}x{} video",
             self.width,
             self.height
         );
-        let stride = picture.width as usize * 3;
-        ensure!(
-            picture.data.len() >= stride * picture.height as usize,
-            "short picture"
-        );
-        let mut yuv = color::to_yuv(
-            &picture.data,
-            stride,
-            self.width as usize,
-            self.height as usize,
-        );
+        let stride = width as usize * 3;
+        ensure!(rgb.len() >= stride * height as usize, "short picture");
+        let mut yuv = color::to_yuv(rgb, stride, self.width as usize, self.height as usize);
         let mut planes = sys::EbSvtIOFormat {
             luma: yuv.y.as_mut_ptr(),
             cb: yuv.u.as_mut_ptr(),

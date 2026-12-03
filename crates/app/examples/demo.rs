@@ -69,6 +69,7 @@ impl Demo<'_> {
             unix_ms: at,
             media: media.into(),
             source: source.into(),
+            key: false,
         };
         self.recorder.record(level, info, data)
     }

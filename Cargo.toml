@@ -25,6 +25,7 @@ wayrecall-audio = { path = "crates/audio" }
 wayrecall-speech = { path = "crates/speech" }
 wayrecall-view = { path = "crates/view" }
 wayrecall-core = { path = "crates/core" }
+wayrecall-video = { path = "crates/video" }
 zeroize = "1"
 # Only to download the speech model, when asked to.
 ureq = { version = "3", default-features = false, features = ["rustls"] }

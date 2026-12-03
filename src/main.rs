@@ -9,6 +9,7 @@ mod prompt;
 mod reading;
 mod service;
 mod speech_model;
+mod video;
 
 use std::fs;
 use std::io::Write;
@@ -193,6 +194,10 @@ struct Options {
     /// Store every picture, even when nothing changed.
     #[arg(long)]
     keep_all: bool,
+    /// How full pictures are stored: av1 or jpeg [default: as in
+    /// `settings`, av1 unless changed].
+    #[arg(long, value_parser = ["av1", "jpeg"])]
+    codec: Option<String>,
     /// JPEG quality [default: as in `settings`, 85 unless changed].
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: Option<u8>,
@@ -274,6 +279,8 @@ struct ArchiveSink {
     recorder: Recorder,
     /// Absent with --keep-all.
     full: Option<Dedup>,
+    /// Absent when full pictures are JPEG.
+    video: Option<video::Video>,
     thin: Dedup,
     /// Absent with --no-ocr.
     reading: Option<Reading>,
@@ -314,20 +321,48 @@ impl ArchiveSink {
             unix_ms,
             media: "image/jpeg".into(),
             source: output.to_owned(),
+            key: false,
         };
         let print = Rc::new(Fingerprint::of(image));
         let mut done = "unchanged".to_owned();
-        if self
+        let changed = self
             .full
             .as_ref()
-            .is_none_or(|d| d.wants(output, &print, unix_ms))
-        {
-            let jpeg = encode(image, quality)?;
-            self.recorder.record(Level::Full, info(), &jpeg)?;
+            .is_none_or(|d| d.wants(output, &print, unix_ms));
+        let starts = self
+            .video
+            .as_ref()
+            .is_some_and(|v| v.starts(output, unix_ms, image));
+        if changed || starts {
+            let packet = self
+                .video
+                .as_mut()
+                .and_then(|v| v.encode(output, unix_ms, image));
+            if let Some(packet) = packet {
+                let info = Info {
+                    media: wayrecall_video::MEDIA.into(),
+                    key: packet.key,
+                    ..info()
+                };
+                if let Err(e) = self.recorder.record(Level::Full, info, &packet.data) {
+                    if let Some(video) = &mut self.video {
+                        video.forget(output);
+                    }
+                    return Err(e);
+                }
+                done = format!(
+                    "{} KiB{}",
+                    packet.data.len() / 1024,
+                    if packet.key { " key" } else { "" }
+                );
+            } else {
+                let jpeg = encode(image, quality)?;
+                self.recorder.record(Level::Full, info(), &jpeg)?;
+                done = format!("{} KiB", jpeg.len() / 1024);
+            }
             if let Some(dedup) = &mut self.full {
                 dedup.saved(output, print.clone(), unix_ms);
             }
-            done = format!("{} KiB", jpeg.len() / 1024);
             if let Some(reading) = &self.reading {
                 reading.submit(unix_ms, output, image.clone());
             }
@@ -374,6 +409,7 @@ impl ArchiveSink {
                 unix_ms: piece.unix_ms,
                 media: wayrecall_audio::MEDIA.into(),
                 source: source.name().into(),
+                key: false,
             };
             self.recorder.record(Level::Audio, info, &piece.file)?;
             if let Some(listening) = &self.listening {
@@ -480,6 +516,7 @@ impl ArchiveSink {
                 unix_ms,
                 media: event::MEDIA.into(),
                 source: event::SOURCE.into(),
+                key: false,
             };
             self.recorder
                 .record(Level::Text, info, &event::encode(event)?)
@@ -495,6 +532,7 @@ fn store_speech(recorder: &mut Recorder, said: Said) -> Result<()> {
         unix_ms: said.said.first().map_or(0, |u| u.unix_ms),
         media: speech::MEDIA.into(),
         source: said.source.name().into(),
+        key: false,
     };
     recorder.record(Level::Text, info, &speech::encode(said.said)?)
 }
@@ -504,6 +542,7 @@ fn store_text(recorder: &mut Recorder, page: Page) -> Result<()> {
         unix_ms: page.unix_ms,
         media: text::MEDIA.into(),
         source: page.output,
+        key: false,
     };
     recorder.record(Level::Text, info, &text::encode(page.lines)?)
 }
@@ -570,11 +609,15 @@ impl Sink {
         if audio.is_some() {
             service::notify_audio(&options.audio);
         }
+        let av1 = options.codec.as_deref() != Some("jpeg");
+        let slot_ms = recorder.slot_ms();
         Ok(Self::Archive(Box::new(ArchiveSink {
             recorder,
             audio,
             listening,
-            full: (!options.keep_all).then(|| Dedup::new(dedup::FULL)),
+            full: (!options.keep_all)
+                .then(|| Dedup::new(if av1 { dedup::VIDEO } else { dedup::FULL })),
+            video: av1.then(|| video::Video::new(slot_ms)),
             thin: Dedup::new(dedup::THIN),
             reading: (!options.no_ocr)
                 .then(|| Reading::start(usize::from(options.ocr_threads)))
@@ -607,6 +650,15 @@ impl Sink {
             write_private(dir, &format!("{unix_ms}-{}.jpg", file_safe(output)), &jpeg)?;
         }
         Ok(format!("{} KiB", jpeg.len() / 1024))
+    }
+
+    /// The screens of this round: encoders of the others are let go.
+    fn captured(&mut self, outputs: std::collections::HashSet<&str>) {
+        if let Self::Archive(archive) = self {
+            if let Some(video) = &mut archive.video {
+                video.keep_only(&outputs);
+            }
+        }
     }
 
     fn paused(&mut self) {
@@ -746,6 +798,9 @@ fn run(
     options.no_ocr |= !settings.ocr;
     options.no_transcription |= !settings.transcription;
     options.quality.get_or_insert(settings.quality);
+    options
+        .codec
+        .get_or_insert_with(|| settings.codec.name().to_owned());
     let once = interval == Some(0.0);
     if options.audio.is_empty() && !options.no_audio && !plain && !once {
         options.audio = settings.audio.iter().map(|s| Source::from(*s)).collect();
@@ -822,6 +877,7 @@ fn capture_loop(
             }
         }
         let mut saved = 0;
+        sink.captured(shots.iter().map(|s| s.output.as_str()).collect());
         for shot in shots {
             let done = shot.result.and_then(|image| {
                 let image = Arc::new(image);

@@ -102,6 +102,7 @@ fn info(unix_ms: u64) -> Info {
         unix_ms,
         media: "image/jpeg".into(),
         source: "eDP-1".into(),
+        key: false,
     }
 }
 

@@ -28,6 +28,15 @@ pub const FULL: Policy = Policy {
     at_least: Duration::from_secs(5 * 60),
 };
 
+/// Video: a small change costs little, so any is stored at once. A key
+/// picture at each pack (see video.rs) stands for "saved at least".
+pub const VIDEO: Policy = Policy {
+    small: 0.0,
+    small_every: Duration::ZERO,
+    every: Duration::ZERO,
+    at_least: Duration::MAX,
+};
+
 pub const THIN: Policy = Policy {
     small: 0.0,
     small_every: Duration::ZERO,

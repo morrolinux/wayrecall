@@ -32,7 +32,7 @@ python3 -I "$here/pty-init.py" - "$bin" init >/dev/null 2>&1; [ $? != 0 ]; check
 run --count 4; check $? "run into the archive"
 [ "$(total)" = 4 ]; check $? "four records listed"
 grim "$work/ref.png"; unlock export --out "$work/x" >/dev/null 2>&1; check $? "export today"
-f=$(ls "$work/x"/*-full.jpg | head -1); t=$(ls "$work/x"/*-thin.jpg | head -1)
+f=$(ls "$work/x"/*-full.png | head -1); t=$(ls "$work/x"/*-thin.jpg | head -1)
 python3 -I - "$f" "$work/ref.png" <<'P'
 import sys
 from PIL import Image, ImageChops, ImageStat
@@ -47,7 +47,7 @@ check $? "exported picture is the screen"
 [ "$(stat -c %a "$work/x")$(stat -c %a "$f")" = 700600 ]; check $? "exported files are private"
 # JPEGs start with ff d8 ff e0; nothing like that may be in the archive.
 ! grep -rqaP '\xff\xd8\xff\xe0..JFIF' "$arch"; check $? "no plain picture in the archive"
-grep -qaP '\xff\xd8\xff\xe0..JFIF' "$f"; check $? "control: the search finds a plain picture"
+grep -qaP '\xff\xd8\xff\xe0..JFIF' "$t"; check $? "control: the search finds a plain picture"
 
 (pass="abacus abacus abacus abacus abacus abacus abacus"; unlock list) >"$work/log" 2>&1; [ $? = 1 ] && ! grep -q HEADLESS "$work/log"; check $? "wrong passphrase"
 printf '%s\n' "$recovery" | "$bin" list --level full --recovery >"$work/log" 2>&1 && [ "$(grep -c HEADLESS "$work/log")" = 4 ]; check $? "recovery key"
@@ -76,6 +76,15 @@ a, b = (Image.open(p).convert('RGB') for p in sys.argv[1:])
 sys.exit(sum(ImageStat.Stat(ImageChops.difference(a, b)).mean) / 3 >= 3)
 P
 check $? "the last picture kept is the current screen"
+# Video: a period starting mid-pack is decoded from the pack's key picture.
+"$bin" run --verbose --keep-all --interval 1 --count 4 >"$work/log" 2>&1 & p=$!; sleep 2.5; mid=$(date +%FT%T); wait $p
+rm -rf "$work/m"; unlock export --level full --from "$mid" --out "$work/m" >"$work/log" 2>&1; rc=$?; n=$(ls "$work/m"/*-full.png 2>/dev/null | wc -l)
+[ $rc = 0 ] && [ $n -ge 1 ] && [ $n -le 2 ]; check $? "export from the middle of a pack ($n pictures, rc=$rc)"
+"$bin" settings --codec jpeg >"$work/log" && grep -qx 'codec: jpeg' "$work/log"; check $? "codec setting"
+! "$bin" settings --codec h264 >/dev/null 2>&1; check $? "unknown codec refused"
+sleep 1; from=$(date +%FT%T); sleep 1; run --count 2; rm -rf "$work/j"; unlock export --level full --from "$from" --out "$work/j" >/dev/null 2>&1
+[ "$(ls "$work/j"/*-full.jpg 2>/dev/null | wc -l)" = 2 ] && [ -z "$(ls "$work/j"/*-full.png 2>/dev/null)" ]; check $? "JPEG when set so"
+"$bin" settings --codec av1 >/dev/null; check $? "back to AV1"
 "$bin" run --verbose --interval 0.3 >"$work/log" 2>&1 & p=$!; sleep 1; "$bin" retention --apply >"$work/two" 2>&1; rc=$?; kill $p; wait $p
 [ $rc = 1 ] && grep -q 'applies it by itself' "$work/two"; check $? "retention is not applied under a running recorder"
 "$bin" retention --full 7 --text forever >/dev/null && "$bin" retention >"$work/log" && grep -qx 'full: 7 days' "$work/log" && grep -qx 'text: forever' "$work/log" && grep -qx 'thin: 90 days' "$work/log"; check $? "retention settings"
@@ -113,7 +122,7 @@ unlock search fattura >"$work/s" 2>"$work/log"; check $? "search"
 grep -q 'HEADLESS' "$work/s" && grep -q '    .*Fattura' "$work/s"; check $? "found ($(grep -m1 Fattura "$work/s" | tr -s ' '))"
 unlock search perché riunione 2>/dev/null | grep -q riunione; check $? "found whatever the accents"
 [ -z "$(unlock search fattura promemoria 2>/dev/null)" ]; check $? "not together, not found"
-unlock search promemoria --export "$work/hit" >/dev/null 2>&1; f=$(ls "$work/hit"/*-full.jpg 2>/dev/null | head -1); [ -n "$f" ]; check $? "the picture of a moment"
+unlock search promemoria --export "$work/hit" >/dev/null 2>&1; f=$(ls "$work/hit"/*-full.png 2>/dev/null | head -1); [ -n "$f" ]; check $? "the picture of a moment"
 [ "$(unlock search "del fornitore" 2>/dev/null | grep -c HEADLESS)" = 1 ] && [ -z "$(unlock search "fornitore del" 2>/dev/null)" ]; check $? "phrases"
 ! grep -rqa -e Fattura -e Promemoria "$arch"; check $? "no plain text in the archive or index"
 rm -rf "$arch/index"; unlock search fattura 2>/dev/null | grep -q Fattura; check $? "the index is rebuilt"
