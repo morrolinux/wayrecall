@@ -51,6 +51,9 @@ impl Rng {
 
 struct Demo<'a> {
     recorder: Recorder,
+    /// Full pictures are video, as the recorder makes them: a stream per
+    /// screen, started again in each pack.
+    video: std::collections::HashMap<String, (wayrecall_video::Encoder, u64)>,
     font: FontRef<'a>,
     rng: Rng,
     clip: Vec<f32>,
@@ -72,6 +75,28 @@ impl Demo<'_> {
             key: false,
         };
         self.recorder.record(level, info, data)
+    }
+
+    fn picture(&mut self, at: u64, name: &str, image: &RgbImage) -> Result<()> {
+        let slot = wayrecall_core::time::slot(at, self.recorder.slot_ms());
+        let start = self.video.get(name).is_none_or(|(_, s)| *s != slot);
+        if start {
+            let encoder = wayrecall_video::Encoder::new(
+                image.width(),
+                image.height(),
+                wayrecall_video::Settings::default(),
+            )?;
+            self.video.insert(name.to_owned(), (encoder, slot));
+        }
+        let (encoder, _) = self.video.get_mut(name).context("no stream")?;
+        let packet = encoder.encode_rgb(image.as_raw(), image.width(), image.height(), start)?;
+        let info = Info {
+            unix_ms: at,
+            media: wayrecall_video::MEDIA.into(),
+            source: name.into(),
+            key: packet.key,
+        };
+        self.recorder.record(Level::Full, info, &packet.data)
     }
 
     fn event(&mut self, at: u64, event: Event) -> Result<()> {
@@ -140,7 +165,7 @@ impl Demo<'_> {
             Ok(out)
         };
         if full {
-            self.record(Level::Full, at, "image/jpeg", name, &jpeg(&image, 80)?)?;
+            self.picture(at, name, &image)?;
         }
         let small = image::imageops::thumbnail(&image, 1280, 720);
         self.record(Level::Thin, at, "image/jpeg", name, &jpeg(&small, 60)?)?;
@@ -230,6 +255,7 @@ fn main() -> Result<()> {
     let (recorder, _) = Recorder::open(store)?;
     let mut demo = Demo {
         recorder,
+        video: std::collections::HashMap::new(),
         font: FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT)?,
         rng: Rng(7),
         clip: wayrecall_audio::decode(

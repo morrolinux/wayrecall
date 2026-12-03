@@ -11,12 +11,19 @@ use zeroize::Zeroizing;
 
 use crate::worker::{Answer, Out};
 
+/// What the file is.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Jpeg,
+    Png,
+}
+
 /// Asks where, away from the archive: the dialog waits for the user.
-pub fn ask(data: Zeroizing<Vec<u8>>, name: String, out: Out) {
+pub fn ask(data: Zeroizing<Vec<u8>>, name: String, kind: Kind, out: Out) {
     let spawned = std::thread::Builder::new()
         .name("save".into())
         .spawn(move || {
-            let said = match save(&data, &name) {
+            let said = match save(&data, &name, kind) {
                 Ok(Some(path)) => format!("Saved to {}", path.display()),
                 Ok(None) => return,
                 Err(e) => format!("Not saved: {e:#}"),
@@ -29,11 +36,15 @@ pub fn ask(data: Zeroizing<Vec<u8>>, name: String, out: Out) {
 }
 
 /// Where it went; nothing if the user changed their mind.
-fn save(data: &[u8], name: &str) -> Result<Option<PathBuf>> {
+fn save(data: &[u8], name: &str, kind: Kind) -> Result<Option<PathBuf>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let Some(path) = runtime.block_on(choose(name))? else {
+    let name = match kind {
+        Kind::Jpeg => name.to_owned(),
+        Kind::Png => format!("{}.png", name.strip_suffix(".jpg").unwrap_or(name)),
+    };
+    let Some(path) = runtime.block_on(choose(&name, kind))? else {
         return Ok(None);
     };
     // Only the user can read it, as the archive.
@@ -49,12 +60,16 @@ fn save(data: &[u8], name: &str) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-async fn choose(name: &str) -> Result<Option<PathBuf>> {
+async fn choose(name: &str, kind: Kind) -> Result<Option<PathBuf>> {
+    let filter = match kind {
+        Kind::Jpeg => FileFilter::new("JPEG").mimetype("image/jpeg"),
+        Kind::Png => FileFilter::new("PNG").mimetype("image/png"),
+    };
     let request = SelectedFiles::save_file()
         .title("Save the picture")
         .modal(true)
         .current_name(name)
-        .filter(FileFilter::new("JPEG").mimetype("image/jpeg"))
+        .filter(filter)
         .send()
         .await
         .context("no file chooser: is xdg-desktop-portal running?")?;

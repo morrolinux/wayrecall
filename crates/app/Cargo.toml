@@ -14,7 +14,7 @@ cpal = "0.18"
 # The emoji fonts give the icons.
 egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland"] }
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jiff = "0.2"
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
@@ -24,8 +24,10 @@ wayrecall-audio = { path = "../audio" }
 wayrecall-core = { path = "../core" }
 wayrecall-index = { path = "../index" }
 wayrecall-view = { path = "../view" }
+wayrecall-video = { path = "../video" }
 zeroize = "1"
 
 [dev-dependencies]
+tempfile = "3"
 ab_glyph = "0.2"
 epaint_default_fonts = "0.38"

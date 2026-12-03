@@ -3,6 +3,7 @@
 mod chrome;
 mod composite;
 mod estimate;
+mod frames;
 mod home;
 mod player;
 mod prefs;

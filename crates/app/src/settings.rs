@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::{self, Color32, RichText, Ui};
 use wayrecall_core::pack::Level;
 use wayrecall_core::retention::Retention;
-use wayrecall_core::settings::{AudioSource, Settings, INTERVAL};
+use wayrecall_core::settings::{AudioSource, Codec, Settings, INTERVAL};
 use wayrecall_core::store::Store;
 
 use crate::estimate;
@@ -377,9 +377,21 @@ impl Panel {
                 )
                 .on_hover_text("Seconds between screenshots. A screen that did not change is not stored again.");
                 ui.end_row();
+                ui.label("Stored as");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut s.codec, Codec::Av1, "Video")
+                        .on_hover_text("AV1: about a fifth of the space, text as sharp, colour a little softer");
+                    ui.radio_value(&mut s.codec, Codec::Jpeg, "Pictures")
+                        .on_hover_text("One JPEG each: sharper colour, about five times the space");
+                });
+                ui.end_row();
                 ui.label("Quality");
-                ui.add(egui::Slider::new(&mut s.quality, 30..=100))
-                    .on_hover_text("Of the JPEG pictures: higher is sharper, and larger");
+                ui.add_enabled(
+                    s.codec == Codec::Jpeg,
+                    egui::Slider::new(&mut s.quality, 30..=100),
+                )
+                .on_hover_text("Of the JPEG pictures: higher is sharper, and larger")
+                .on_disabled_hover_text("Video is stored at one quality, as sharp as JPEG at 85");
                 ui.end_row();
                 ui.label("Text");
                 ui.checkbox(&mut s.ocr, "Read the text on the screens")

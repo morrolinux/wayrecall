@@ -15,6 +15,7 @@ use wayrecall_index::Index;
 use wayrecall_view::{self as view, Catalog, Day, Filter, Match, Params, Scene, SceneHit};
 use zeroize::Zeroizing;
 
+use crate::frames::Frames;
 use crate::times;
 
 /// A picture: which one, and how large it has to be.
@@ -245,6 +246,7 @@ fn work(
 ) {
     out.send(Answer::Unlocked(dates(&reader)));
     let mut catalog = Catalog::new(reader);
+    let mut frames = Frames::default();
     let index = searching(search, since, out.clone());
     while let Some(ask) = shared.next() {
         match ask {
@@ -271,22 +273,19 @@ fn work(
                 out.send(Answer::Results(id, results));
             }
             Ask::Image(key, found) => {
-                let image = picture(catalog.reader(), &found, &key);
+                let image = picture(catalog.reader(), &mut frames, &found, &key);
                 if let Err(e) = &image {
                     out.send(Answer::Trouble(format!("picture: {e:#}")));
                 }
                 out.send(Answer::Image(key, image.ok()));
             }
-            Ask::Copy(found) => match catalog.reader().read(&found) {
-                Ok(record) => match decode(&record.data, MAX_SIDE) {
-                    Ok(image) => out.send(Answer::Copied(image)),
-                    Err(e) => out.send(Answer::Trouble(format!("copy: {e:#}"))),
-                },
+            Ask::Copy(found) => match whole(catalog.reader(), &mut frames, &found) {
+                Ok(image) => out.send(Answer::Copied(image)),
                 Err(e) => out.send(Answer::Trouble(format!("copy: {e:#}"))),
             },
-            Ask::Save(found, name) => match catalog.reader().read(&found) {
+            Ask::Save(found, name) => match saved(catalog.reader(), &mut frames, &found) {
                 // The dialog waits for the user: not here.
-                Ok(record) => crate::save::ask(record.data, name, out.clone()),
+                Ok((data, kind)) => crate::save::ask(data, name, kind, out.clone()),
                 Err(e) => out.send(Answer::Trouble(format!("save: {e:#}"))),
             },
             Ask::Sound(at, found) => {
@@ -395,10 +394,63 @@ fn searching(mut search: Search, since: u64, out: Out) -> mpsc::Sender<Query> {
     tx
 }
 
+fn is_video(found: &Found) -> bool {
+    found.info.media == view::video::MEDIA
+}
+
 /// Verified before it is decoded, and decoded within limits.
-fn picture(reader: &Reader, found: &Found, key: &Key) -> Result<egui::ColorImage> {
+fn picture(
+    reader: &Reader,
+    frames: &mut Frames,
+    found: &Found,
+    key: &Key,
+) -> Result<egui::ColorImage> {
+    let limit = key.size.limit();
+    if is_video(found) {
+        return frames.image(reader, found, limit, key.size == Size::Large, from_video);
+    }
     let record = reader.read(found)?;
-    decode(&record.data, key.size.limit())
+    decode(&record.data, limit)
+}
+
+/// The whole picture.
+fn whole(reader: &Reader, frames: &mut Frames, found: &Found) -> Result<egui::ColorImage> {
+    if is_video(found) {
+        return frames.image(reader, found, MAX_SIDE, true, from_video);
+    }
+    decode(&reader.read(found)?.data, MAX_SIDE)
+}
+
+/// As a file: a JPEG as it was recorded, a picture of a video as PNG.
+fn saved(
+    reader: &Reader,
+    frames: &mut Frames,
+    found: &Found,
+) -> Result<(Zeroizing<Vec<u8>>, crate::save::Kind)> {
+    if !is_video(found) {
+        return Ok((reader.read(found)?.data, crate::save::Kind::Jpeg));
+    }
+    let image = whole(reader, frames, found)?;
+    let rgb: Vec<u8> = image
+        .pixels()
+        .iter()
+        .flat_map(|p| [p.r(), p.g(), p.b()])
+        .collect();
+    let mut png = Zeroizing::new(Vec::new());
+    image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(&mut *png),
+        &rgb,
+        image.resolution()[0] as u32,
+        image.resolution()[1] as u32,
+        image::ExtendedColorType::Rgb8,
+    )?;
+    Ok((png, crate::save::Kind::Png))
+}
+
+fn from_video(rgb: wayrecall_video::Rgb, limit: u32) -> Result<egui::ColorImage> {
+    let image =
+        image::RgbImage::from_raw(rgb.width, rgb.height, rgb.data).context("picture size")?;
+    scaled(image, limit)
 }
 
 /// No side longer than the limit.
@@ -410,7 +462,10 @@ fn decode(data: &[u8], limit: u32) -> Result<egui::ColorImage> {
     limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(MAX_ALLOC);
     decoder.limits(limits);
-    let mut rgb = decoder.decode()?.into_rgb8();
+    scaled(decoder.decode()?.into_rgb8(), limit)
+}
+
+fn scaled(mut rgb: image::RgbImage, limit: u32) -> Result<egui::ColorImage> {
     let side = rgb.width().max(rgb.height());
     ensure!(side > 0, "empty picture");
     if side > limit {

@@ -5,6 +5,10 @@
 //! agree with what a real archive grew by: 4 screens of 1920x1080, every 5
 //! seconds at quality 85, took about 70 MiB of full pictures, 3 of reduced
 //! ones and 0.5 of text per screen and hour, and 5 MiB of sound per track.
+//!
+//! As AV1 video (dev/bench/video.py, crates/video/examples/replay.rs), an hour
+//! of the same screens took 5 to 15 MiB each: key pictures, one per screen and
+//! pack, and little for each change.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,7 +17,7 @@ use jiff::civil::Date;
 
 use wayrecall_core::pack::Level;
 use wayrecall_core::retention::Retention;
-use wayrecall_core::settings::Settings;
+use wayrecall_core::settings::{Codec, Settings};
 
 const MB: f64 = 1024.0 * 1024.0;
 
@@ -25,6 +29,10 @@ const SOUND_PER_HOUR: f64 = 24_000.0 / 8.0 * 3600.0 * 1.03;
 
 /// Bits per pixel of a screenshot at quality 85: a quiet screen, a busy one.
 const BITS: (f64, f64) = (0.6, 1.6);
+/// Video: bits per pixel of a key picture, plain and full of text.
+const KEY_BITS: (f64, f64) = (1.0, 1.8);
+/// Video: bits per pixel of each picture of a busy screen, beside the keys.
+const CHANGE_BITS: f64 = 0.08;
 
 /// From least to most, in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -99,6 +107,17 @@ fn per_hour(level: Level, input: &Input) -> Range {
     };
     let tracks = s.audio.len() as f64;
     match level {
+        Level::Full if s.codec == Codec::Av1 => {
+            input.screens.iter().fold(Range::default(), |all, [w, h]| {
+                let pixels = f64::from(*w) * f64::from(*h);
+                // A key picture for each pack, whatever happens.
+                let keys = 60.0 / s.slot_minutes.max(1) as f64;
+                all + Range {
+                    min: keys * pixels * KEY_BITS.0 / 8.0,
+                    max: (keys * KEY_BITS.1 + taken * CHANGE_BITS) * pixels / 8.0,
+                }
+            })
+        }
         Level::Full => input.screens.iter().fold(Range::default(), |all, [w, h]| {
             // Still: once in 5 minutes. Busy: most of those taken.
             let still = taken.min((0.05 * taken).max(12.0));
@@ -236,7 +255,8 @@ mod tests {
     /// What a real archive grew by an hour, per level, is within the range.
     #[test]
     fn a_real_hour_is_within() {
-        let s = settings();
+        let mut s = settings();
+        s.codec = Codec::Jpeg;
         let retention = Retention::default();
         let screens = [[1920, 1080]; 4];
         let input = Input {
@@ -259,6 +279,39 @@ mod tests {
                 range(r)
             );
         }
+    }
+
+    /// Screens of an hour as video, from a still one to a busy one.
+    #[test]
+    fn a_real_hour_of_video_is_within() {
+        let s = settings();
+        let retention = Retention::default();
+        let screens = [[1920, 1080]];
+        let input = Input {
+            settings: &s,
+            retention: &retention,
+            screens: &screens,
+            hours_a_day: 1.0,
+        };
+        let r = per_hour(Level::Full, &input);
+        for seen in [5.4, 11.3, 14.8] {
+            assert!(
+                r.min <= seen * MB && seen * MB <= r.max,
+                "{} not in {}",
+                size(seen * MB),
+                range(r)
+            );
+        }
+        let mut jpeg = settings();
+        jpeg.codec = Codec::Jpeg;
+        let as_jpeg = per_hour(
+            Level::Full,
+            &Input {
+                settings: &jpeg,
+                ..input
+            },
+        );
+        assert!(r.max * 3.0 < as_jpeg.max);
     }
 
     #[test]

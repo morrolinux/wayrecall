@@ -77,7 +77,8 @@ impl Day {
     fn add(&mut self, reader: &Reader, found: &Found) -> Result<()> {
         let (unix_ms, source) = (found.info.unix_ms, found.info.source.clone());
         match (found.entry.level, found.info.media.as_str()) {
-            (level @ (Level::Full | Level::Thin), "image/jpeg") => self.shots.push(Shot {
+            (level @ (Level::Full | Level::Thin), "image/jpeg")
+            | (level @ Level::Full, crate::video::MEDIA) => self.shots.push(Shot {
                 unix_ms,
                 screen: source,
                 full: level == Level::Full,
