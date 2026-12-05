@@ -40,7 +40,11 @@ impl Memory {
 
     fn keys(&self, prefix: &str) -> Vec<String> {
         let objects = self.objects.lock().unwrap();
-        objects.keys().filter(|k| k.starts_with(prefix)).cloned().collect()
+        objects
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect()
     }
 
     fn change(&self, key: &str, f: impl FnOnce(&mut Vec<u8>)) {
@@ -54,7 +58,8 @@ impl Bucket for Memory {
         if left == 0 {
             bail!("no network");
         }
-        self.fail_after.store(left.saturating_sub(1), Ordering::SeqCst);
+        self.fail_after
+            .store(left.saturating_sub(1), Ordering::SeqCst);
         self.puts.lock().unwrap().push(key.to_owned());
         self.objects
             .lock()
@@ -235,7 +240,12 @@ fn a_failure_keeps_the_rest_here_for_later() {
     assert_eq!(case.local_packs(), 2);
     // Only what arrived is listed.
     let device = case.device();
-    assert_eq!(remote::manifest(case.bucket.as_ref(), &device, None).unwrap().len(), 0);
+    assert_eq!(
+        remote::manifest(case.bucket.as_ref(), &device, None)
+            .unwrap()
+            .len(),
+        0
+    );
 
     case.bucket.fail_after.store(usize::MAX, Ordering::SeqCst);
     assert!(uploader.step(Duration::from_secs(60)).unwrap().done);
@@ -281,7 +291,9 @@ fn small_manifest_objects_are_merged() {
     assert!(objects.len() < 20, "{} objects", objects.len());
     let device = case.device();
     assert_eq!(
-        remote::manifest(case.bucket.as_ref(), &device, None).unwrap().len(),
+        remote::manifest(case.bucket.as_ref(), &device, None)
+            .unwrap()
+            .len(),
         300
     );
 }
@@ -355,11 +367,8 @@ fn a_hidden_tail_is_noticed_by_who_saw_it() {
     let log = case.store().entries(&device).unwrap();
     let tip_hash = {
         // The newest point, as a reader that saw it would remember it.
-        let text = std::fs::read_to_string(
-            case.base
-                .join(format!("manifests/{}.log", device.id)),
-        )
-        .unwrap();
+        let text = std::fs::read_to_string(case.base.join(format!("manifests/{}.log", device.id)))
+            .unwrap();
         let last: wayrecall_core::signed::Signed =
             serde_json::from_str(text.lines().last().unwrap()).unwrap();
         last.hash::<wayrecall_core::manifest::Entry>()
@@ -394,7 +403,10 @@ fn a_gap_in_the_middle_is_an_error() {
 fn the_key_to_read_opens_only_for_its_account_and_bucket() {
     let case = Case::new();
     let config = case.store().storage().unwrap().unwrap();
-    assert_eq!(config.read_key(&case.account).unwrap().secret, "read-secret");
+    assert_eq!(
+        config.read_key(&case.account).unwrap().secret,
+        "read-secret"
+    );
     // Moved to another bucket or endpoint by whoever can edit the file.
     let mut moved = config.clone();
     moved.bucket = "elsewhere".into();
@@ -453,8 +465,18 @@ fn reading_asks_the_bucket_once_for_each_pack() {
     let mut r = Recorder::open(case.store()).unwrap().0;
     for slot in 0..4 {
         for i in 0..20 {
-            add(&mut r, Level::Text, T + slot * SLOT + i * 1000, &format!("t{slot}-{i}"));
-            add(&mut r, Level::Full, T + slot * SLOT + i * 1000, &format!("p{slot}-{i}"));
+            add(
+                &mut r,
+                Level::Text,
+                T + slot * SLOT + i * 1000,
+                &format!("t{slot}-{i}"),
+            );
+            add(
+                &mut r,
+                Level::Full,
+                T + slot * SLOT + i * 1000,
+                &format!("p{slot}-{i}"),
+            );
         }
     }
     r.finish().unwrap();
@@ -473,4 +495,116 @@ fn reading_asks_the_bucket_once_for_each_pack() {
     assert_eq!(case.bucket.gets.load(Ordering::SeqCst) - before, 8);
     // And they are what was written.
     assert_eq!(case.texts(&reader).len(), 160);
+}
+
+#[test]
+fn leaving_brings_everything_back_then_empties_the_bucket() {
+    let case = Case::new();
+    case.record(T, 5);
+    let before = case.texts(&case.reader(false));
+    case.step();
+    assert_eq!(case.local_packs(), 0);
+    let store = case.store();
+    let (packs, bytes) = remote::in_bucket(&store).unwrap();
+    assert_eq!(packs, 5);
+    assert!(bytes > 0);
+
+    let seen = Mutex::new(Vec::new());
+    let report = |b: remote::Back| seen.lock().unwrap().push(b);
+    let left = remote::leave(&store, case.bucket.as_ref(), case.bucket.as_ref(), &report).unwrap();
+    assert_eq!(
+        (left.fetched, left.bytes, left.missing, left.left_behind),
+        (5, bytes, 0, 0)
+    );
+    let last = *seen.lock().unwrap().last().unwrap();
+    assert_eq!((last.fetched, last.to_fetch, last.bytes), (5, 5, bytes));
+    assert_eq!(last.deleted, last.to_delete);
+
+    // Here, readable without the bucket; nothing of it there; forgotten.
+    assert_eq!(case.local_packs(), 5);
+    assert_eq!(case.texts(&case.reader(false)), before);
+    assert!(case.store().verify().unwrap().is_empty());
+    assert!(
+        case.bucket.keys("").is_empty(),
+        "{:?}",
+        case.bucket.keys("")
+    );
+    assert!(case.store().storage().unwrap().is_none());
+    assert_eq!(remote::in_bucket(&case.store()).unwrap(), (0, 0));
+
+    // Recording goes on here.
+    case.record(T + DAY, 2);
+    assert_eq!(case.local_packs(), 7);
+}
+
+#[test]
+fn leaving_deletes_nothing_until_all_is_here() {
+    let case = Case::new();
+    case.record(T, 4);
+    case.step();
+    let damaged = case.bucket.keys("packs/")[2].clone();
+    case.bucket.change(&damaged, |b| b[10] ^= 1);
+    let n = case.bucket.keys("").len();
+    let store = case.store();
+    let e = remote::leave(&store, case.bucket.as_ref(), case.bucket.as_ref(), &|_| {}).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("differs from the manifest"),
+        "{e:#}"
+    );
+    assert_eq!(case.bucket.keys("").len(), n);
+    assert!(case.store().storage().unwrap().is_some());
+
+    // Mended, done again: what came back already is not fetched again.
+    case.bucket.change(&damaged, |b| b[10] ^= 1);
+    let here = case.local_packs();
+    let left = remote::leave(&store, case.bucket.as_ref(), case.bucket.as_ref(), &|_| {}).unwrap();
+    assert_eq!(left.fetched, 4 - here);
+    assert_eq!(case.local_packs(), 4);
+    assert!(case.bucket.keys("").is_empty());
+}
+
+#[test]
+fn leaving_waits_for_the_recorder_to_stop() {
+    let case = Case::new();
+    case.record(T, 2);
+    case.step();
+    let recorder = Recorder::open(case.store()).unwrap();
+    let e = remote::leave(
+        &case.store(),
+        case.bucket.as_ref(),
+        case.bucket.as_ref(),
+        &|_| {},
+    )
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("stop it first"), "{e:#}");
+    drop(recorder);
+    assert!(!case.bucket.keys("packs/").is_empty());
+}
+
+#[test]
+fn leaving_keeps_what_another_pc_put_in_the_bucket() {
+    let case = Case::new();
+    case.record(T, 2);
+    case.step();
+    case.bucket
+        .put("account/certificates/other.json", b"{}")
+        .unwrap();
+    case.bucket
+        .put("packs/other/text/2026-12-01/x.pack", b"x")
+        .unwrap();
+    remote::leave(
+        &case.store(),
+        case.bucket.as_ref(),
+        case.bucket.as_ref(),
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        case.bucket.keys(""),
+        [
+            "account/account.json",
+            "account/certificates/other.json",
+            "packs/other/text/2026-12-01/x.pack"
+        ]
+    );
 }

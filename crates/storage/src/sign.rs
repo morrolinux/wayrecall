@@ -74,7 +74,12 @@ pub(crate) fn authorization(request: &Request, region: &str, id: &str, secret: &
         ("x-amz-content-sha256", request.payload_sha256.to_owned()),
         ("x-amz-date", request.amz_date.to_owned()),
     ];
-    headers.extend(request.headers.iter().map(|(k, v)| (*k, v.trim().to_owned())));
+    headers.extend(
+        request
+            .headers
+            .iter()
+            .map(|(k, v)| (*k, v.trim().to_owned())),
+    );
     headers.sort();
     let signed: Vec<&str> = headers.iter().map(|(k, _)| *k).collect();
     let signed = signed.join(";");
@@ -109,7 +114,9 @@ pub(crate) fn authorization(request: &Request, region: &str, id: &str, secret: &
         key = hmac(&key, part.as_bytes());
     }
     let signature = hex(&hmac(&key, to_sign.as_bytes()));
-    format!("AWS4-HMAC-SHA256 Credential={id}/{scope}, SignedHeaders={signed}, Signature={signature}")
+    format!(
+        "AWS4-HMAC-SHA256 Credential={id}/{scope}, SignedHeaders={signed}, Signature={signature}"
+    )
 }
 
 /// "YYYYMMDDTHHMMSSZ" from Unix seconds.

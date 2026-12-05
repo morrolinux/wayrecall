@@ -46,6 +46,13 @@ pub enum Action {
         #[command(flatten)]
         unlock: Unlock,
     },
+    /// Back to this PC only: bring every pack back from the bucket, check
+    /// it, then delete from the bucket what this PC put there and forget
+    /// the bucket. The recorder must be stopped (`wayrecall service stop`).
+    Leave {
+        #[command(flatten)]
+        unlock: Unlock,
+    },
 }
 
 pub fn run(action: &Action, location: &Location) -> Result<()> {
@@ -61,6 +68,7 @@ pub fn run(action: &Action, location: &Location) -> Result<()> {
         Action::Status => status(&store),
         Action::Check { unlock } => check(&store, unlock),
         Action::Verify { unlock } => verify(&store, unlock),
+        Action::Leave { unlock } => leave(&store, unlock),
     }
 }
 
@@ -194,9 +202,8 @@ fn check(store: &Store, unlock: &Unlock) -> Result<()> {
             warnings += 1;
         }
     };
-    let failed = |what: &str, e: &anyhow::Error| -> anyhow::Error {
-        anyhow::anyhow!("{what}: {e:#}")
-    };
+    let failed =
+        |what: &str, e: &anyhow::Error| -> anyhow::Error { anyhow::anyhow!("{what}: {e:#}") };
 
     writer
         .put(&probe, b"first")
@@ -216,7 +223,10 @@ fn check(store: &Store, unlock: &Unlock) -> Result<()> {
     let read = writer.get(&probe, None).map(|_| ());
     match outcome(&read) {
         Some(false) => say(true, "the key to write cannot read"),
-        Some(true) => say(false, "the key to write can also read: a stolen one downloads everything (encrypted)"),
+        Some(true) => say(
+            false,
+            "the key to write can also read: a stolen one downloads everything (encrypted)",
+        ),
         None => bail!("reading with the key to write: {:#}", read.unwrap_err()),
     }
     let listed = writer.list("check/").map(|_| ());
@@ -237,7 +247,10 @@ fn check(store: &Store, unlock: &Unlock) -> Result<()> {
     let got = reader
         .get(&probe, None)
         .map_err(|e| failed("the key to read cannot read", &e))?;
-    ensure!(got.is_some(), "the key to read does not see what was written");
+    ensure!(
+        got.is_some(),
+        "the key to read does not see what was written"
+    );
     say(true, "the key to read reads");
     reader
         .list("check/")
@@ -284,8 +297,7 @@ fn verify(store: &Store, unlock: &Unlock) -> Result<()> {
     let mut problems = 0;
     for device in store.devices()? {
         let local = store.entries(&device)?;
-        let remote = remote::manifest(&bucket, &device, None)
-            .context("the bucket's manifest")?;
+        let remote = remote::manifest(&bucket, &device, None).context("the bucket's manifest")?;
         ensure!(
             local.starts_with(&remote),
             "the bucket's manifest differs from this PC's"
@@ -323,5 +335,58 @@ fn verify(store: &Store, unlock: &Unlock) -> Result<()> {
     }
     ensure!(problems == 0, "{problems} problems");
     println!("no damage found; `wayrecall verify --deep` also decrypts everything");
+    Ok(())
+}
+
+fn leave(store: &Store, unlock: &Unlock) -> Result<()> {
+    let config = configured(store)?;
+    let (packs, bytes) = remote::in_bucket(store)?;
+    println!(
+        "{packs} packs ({}) to bring back from {}",
+        gib(bytes),
+        config.bucket
+    );
+    let account = unlock.account(store)?;
+    let read = S3::reader(&config, &account)?;
+    drop(account);
+    let write = S3::writer(&config)?;
+    // A line every tenth of the way.
+    let said = std::sync::atomic::AtomicU64::new(0);
+    let report = |b: remote::Back| {
+        let tenth = match (b.to_bytes, b.to_delete) {
+            (n, _) if b.deleted == 0 && n > 0 => b.bytes * 10 / n,
+            (_, n) if n > 0 => 10 + b.deleted as u64 * 10 / n as u64,
+            _ => return,
+        };
+        if said.fetch_max(tenth + 1, std::sync::atomic::Ordering::Relaxed) <= tenth {
+            if tenth <= 10 {
+                println!("brought back {} of {} packs", b.fetched, b.to_fetch);
+            } else {
+                println!(
+                    "deleted {} of {} objects in the bucket",
+                    b.deleted, b.to_delete
+                );
+            }
+        }
+    };
+    let left = remote::leave(store, &read, &write, &report)?;
+    println!(
+        "{} packs ({}) brought back; the bucket is forgotten",
+        left.fetched,
+        gib(left.bytes)
+    );
+    if left.missing > 0 {
+        eprintln!(
+            "{} packs were in neither place: deleted here before they were sent",
+            left.missing
+        );
+    }
+    if left.left_behind > 0 {
+        eprintln!(
+            "{} objects in the bucket matched nothing here, and were left there",
+            left.left_behind
+        );
+    }
+    println!("if the service is installed, `wayrecall service install` takes its network away");
     Ok(())
 }

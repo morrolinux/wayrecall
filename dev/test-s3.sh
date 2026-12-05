@@ -104,6 +104,26 @@ run --count 2; check $? "back online"
 unlock storage verify >"$work/log" 2>&1; check $? "the bucket matches the manifest"
 unlock list --level text >"$work/log" 2>/dev/null; grep -q buffer "$work/log" || unlock export --level text --out "$work/ev" >/dev/null 2>&1; grep -qs '"buffer"' "$work"/ev/*recorder* ; check $? "the pause is noted with its reason"
 
+# Back to this PC only.
+"$bin" run --verbose --keep-all --interval 0.3 >"$work/log" 2>&1 & p=$!; sleep 3
+unlock storage leave >"$work/leave" 2>&1; [ $? = 1 ] && grep -q 'stop it first' "$work/leave"; check $? "leave waits for the recorder to stop"
+kill -TERM $p; wait $p
+n=$(keys "packs/$device/" | wc -l)
+unlock storage leave >"$work/leave" 2>&1; [ $? = 1 ] && grep -q 'differs from the manifest' "$work/leave"; check $? "leave refuses the pack the bucket changed"
+[ "$(keys "packs/$device/" | wc -l)" = "$n" ] && [ -e "$arch/storage.json" ]; check $? "and deletes nothing in the bucket"
+python3 -I -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[-5]^=1; open(sys.argv[1],"wb").write(b)' "$work/pack"
+curl -s -g --aws-sigv4 "aws:amz:$WAYRECALL_S3_REGION:s3" --user "$WAYRECALL_S3_WRITE_ID:$WAYRECALL_S3_WRITE_SECRET" -X PUT --data-binary @"$work/pack" "$WAYRECALL_S3_ENDPOINT/$WAYRECALL_S3_BUCKET/$k"
+before=$(total)  # the pack the bucket changed is whole again
+unlock storage leave >"$work/leave" 2>&1; check $? "leave"
+grep -q 'brought back; the bucket is forgotten' "$work/leave"; check $? "leave says what it did"
+[ -z "$(keys "packs/$device/")$(keys "manifests/$device/")$(keys "epochs/$device/")$(keys "retention/$device")$(keys "account/certificates/$device")" ]; check $? "nothing of this PC left in the bucket"
+[ ! -e "$arch/storage.json" ] && [ ! -e "$arch/upload.json" ]; check $? "the bucket is forgotten"
+[ "$(local_packs)" = "$(wc -l <"$arch/manifests/$device.log")" ]; check $? "every pack here"
+after=$(total); [ "$after" = "$before" ]; check $? "all pictures listed, from here ($before, $after)"
+unlock verify --deep >"$work/log" 2>&1; check $? "verify --deep, here"
+run --count 2; check $? "records here again"
+[ "$(local_packs)" -gt "$n" ] && [ -z "$(keys "packs/$device/")" ]; check $? "and keeps it here"
+
 # Clean up what this test sent.
 for p in "packs/$device/" "manifests/$device/" "epochs/$device/" "retention/$device" "account/certificates/$device"; do
   for k in $(keys "$p"); do s3 WRITE DELETE "$k"; done

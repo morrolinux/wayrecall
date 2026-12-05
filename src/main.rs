@@ -882,13 +882,25 @@ fn capture_loop(
         }
         let locked = lock.is_locked();
         if locked || full {
-            ensure!(!interval.is_zero(), "{}", if locked { "the screen is locked" } else { "the upload buffer is full" });
+            ensure!(
+                !interval.is_zero(),
+                "{}",
+                if locked {
+                    "the screen is locked"
+                } else {
+                    "the upload buffer is full"
+                }
+            );
             if !paused {
                 if locked {
                     eprintln!("screen locked, capture paused");
                 }
                 paused = true;
-                sink.paused(if locked { Reason::Locked } else { Reason::Buffer });
+                sink.paused(if locked {
+                    Reason::Locked
+                } else {
+                    Reason::Buffer
+                });
             }
             if stop.wait_for_next(&mut next, interval) {
                 return Ok(());

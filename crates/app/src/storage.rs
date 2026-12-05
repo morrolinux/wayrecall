@@ -106,6 +106,28 @@ pub struct Storage {
     /// Set when the bucket was just connected: the service is installed
     /// again, as it needs the network now, and restarted.
     pub connected: bool,
+    /// The archive is open: the key to read can be had.
+    pub unlocked: bool,
+    /// The archive is coming back from the bucket.
+    pub leaving: bool,
+    /// Bringing it back was asked for.
+    leave_asked: bool,
+    /// What is in the bucket, and free here.
+    measuring_away: Option<Pending<Result<Away, String>>>,
+    away: Option<Result<Away, String>>,
+}
+
+#[derive(Clone, Copy)]
+struct Away {
+    packs: usize,
+    bytes: u64,
+    free: u64,
+}
+
+fn away(store: &Store) -> Result<Away, String> {
+    let (packs, bytes) = wayrecall_core::remote::in_bucket(store).map_err(|e| format!("{e:#}"))?;
+    let free = wayrecall_core::remote::free_here(store).map_err(|e| format!("{e:#}"))?;
+    Ok(Away { packs, bytes, free })
 }
 
 impl Storage {
@@ -131,6 +153,11 @@ impl Storage {
             sent: None,
             said: None,
             connected: false,
+            unlocked: false,
+            leaving: false,
+            leave_asked: false,
+            measuring_away: None,
+            away: None,
         };
         storage.look(ctx);
         (storage, problem)
@@ -170,6 +197,24 @@ impl Storage {
         self.connecting.is_some() || self.testing.is_some()
     }
 
+    /// Whether bringing the archive back was just asked for.
+    pub fn take_leave(&mut self) -> bool {
+        std::mem::take(&mut self.leave_asked)
+    }
+
+    /// The archive came back, or not: as the files say now.
+    pub fn reload(&mut self, ctx: &egui::Context) {
+        self.saved = self.store.storage().ok().flatten();
+        self.edited = self.saved.clone();
+        self.choice = if self.saved.is_some() {
+            Choice::Bucket
+        } else {
+            Choice::Here
+        };
+        self.away = None;
+        self.look(ctx);
+    }
+
     /// `here` is what the archive takes on this PC, if measured.
     /// `installed`: whether the recording service is.
     pub fn show(&mut self, ui: &mut Ui, here: Option<u64>, installed: bool) {
@@ -202,24 +247,30 @@ impl Storage {
         }
         if let Some(done) = take(&self.testing) {
             self.testing = None;
-            self.said = Some(done.map(|()| "The bucket answers, and the key to write works.".into()));
+            self.said =
+                Some(done.map(|()| "The bucket answers, and the key to write works.".into()));
         }
         if let Some(sent) = take(&self.looking) {
             self.looking = None;
             self.sent = Some(sent);
         }
+        if let Some(away) = take(&self.measuring_away) {
+            self.measuring_away = None;
+            self.away = Some(away);
+        }
         let fixed = self.saved.is_some();
         ui.horizontal(|ui| {
             ui.label("The archive is kept");
             ui.add_space(8.0);
-            ui.add_enabled_ui(!fixed && !self.busy(), |ui| {
+            ui.add_enabled_ui(!self.busy() && !self.leaving, |ui| {
                 ui.radio_value(&mut self.choice, Choice::Here, "on this PC only");
                 ui.radio_value(&mut self.choice, Choice::Bucket, "in an S3 bucket");
             });
         });
         ui.add_space(10.0);
         match (self.choice, fixed) {
-            (Choice::Here, _) => {
+            (Choice::Here, true) => self.leave_ui(ui),
+            (Choice::Here, false) => {
                 ui.weak(
                     "Nothing leaves this PC. The archive's folder is the only copy: \
                      copy it elsewhere, with the recorder stopped, to have a backup.",
@@ -456,9 +507,69 @@ impl Storage {
         });
         ui.add_space(6.0);
         ui.weak(
-            "Where the archive goes cannot be changed yet: what is in the bucket would be \
-             left behind. `wayrecall storage check` also tries what the keys must not allow.",
+            "To keep the archive on this PC only again, choose it above: everything comes \
+             back here first. Another bucket cannot be chosen yet. `wayrecall storage check` \
+             also tries what the keys must not allow.",
         );
+    }
+
+    fn leave_ui(&mut self, ui: &mut Ui) {
+        if self.leaving {
+            ui.label("The archive is coming back: the bar under the search shows how far.");
+            return;
+        }
+        if self.away.is_none() && self.measuring_away.is_none() {
+            let store = self.store.clone();
+            self.measuring_away = Some(later(ui.ctx(), move || away(&store)));
+        }
+        let bucket = self.saved.as_ref().map_or("", |c| c.bucket.as_str());
+        let mut ready = self.unlocked;
+        match &self.away {
+            Some(Ok(a)) => {
+                ui.label(format!(
+                    "{} packs ({}) come back from {bucket}; {} free here.",
+                    a.packs,
+                    estimate::size(a.bytes as f64),
+                    estimate::size(a.free as f64)
+                ));
+                if a.free < a.bytes + GIB {
+                    ready = false;
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "Not enough room here: free some space first.",
+                    );
+                }
+            }
+            Some(Err(e)) => {
+                ready = false;
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            None => {
+                ready = false;
+                ui.spinner();
+            }
+        }
+        ui.add_space(6.0);
+        ui.weak(
+            "Each pack is checked as it comes back. Only once all are here is what this PC \
+             put in the bucket deleted, and the bucket forgotten. The recorder stops \
+             meanwhile, and starts again without network.",
+        );
+        if !self.unlocked {
+            ui.weak("Unlock the archive first: the key to read needs the passphrase.");
+        }
+        ui.add_space(8.0);
+        if ui
+            .add_enabled(
+                ready,
+                egui::Button::new("Bring it back and empty the bucket"),
+            )
+            .clicked()
+        {
+            self.leave_asked = true;
+            self.leaving = true;
+            self.said = None;
+        }
     }
 }
 

@@ -4,10 +4,11 @@
 //! which order, and what is kept locally is decided here, without any key that
 //! can read the archive.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -21,7 +22,7 @@ use crate::manifest::{self, Entry, Follow};
 use crate::pack::Level;
 use crate::retention::{Expired, Retention};
 use crate::signed::{Document, Signed};
-use crate::store::{read_json, write_json, Store};
+use crate::store::{read_json, write_json, write_private, Store};
 use crate::{check_version, crypt, Hash, Id, VERSION};
 
 /// What a bucket must do. Errors are for what may work when tried again;
@@ -380,8 +381,10 @@ impl Uploader {
         let public = self.device.public().clone();
         for (id, signed) in self.store.epochs(&public)? {
             if !self.state.epochs.contains(&id) {
-                self.bucket
-                    .put(&epoch_key(&public.id, &id), &serde_json::to_vec_pretty(&signed)?)?;
+                self.bucket.put(
+                    &epoch_key(&public.id, &id),
+                    &serde_json::to_vec_pretty(&signed)?,
+                )?;
                 self.state.epochs.insert(id);
                 self.save()?;
             }
@@ -456,8 +459,10 @@ impl Uploader {
         }
         let chain = &self.log.chain[first as usize..end as usize];
         let id = self.device.public().id;
-        self.bucket
-            .put(&manifest_key(&id, first, end - 1), &manifest::to_lines(chain)?)?;
+        self.bucket.put(
+            &manifest_key(&id, first, end - 1),
+            &manifest::to_lines(chain)?,
+        )?;
         self.state.objects.push([first, end - 1]);
         self.save()
     }
@@ -509,6 +514,209 @@ impl Uploader {
         }
         Ok(deleted)
     }
+}
+
+/// How far bringing the archive back has gone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Back {
+    pub fetched: usize,
+    pub to_fetch: usize,
+    pub bytes: u64,
+    pub to_bytes: u64,
+    pub deleted: usize,
+    pub to_delete: usize,
+}
+
+/// What bringing the archive back did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Left {
+    pub fetched: usize,
+    pub bytes: u64,
+    /// Listed here, not expired, yet in neither place: deleted here before
+    /// they could be sent.
+    pub missing: usize,
+    /// Objects of this PC that nothing here accounts for, left in the bucket.
+    pub left_behind: usize,
+}
+
+/// Requests to the bucket at once, bringing the archive back.
+const BACK_AT_ONCE: usize = 8;
+
+/// Room kept free, beyond what comes back.
+const MARGIN: u64 = 1 << 30;
+
+/// What waits in the bucket for this PC: packs and their bytes. Without
+/// network or keys, from what was sent.
+pub fn in_bucket(store: &Store) -> Result<(usize, u64)> {
+    let state = State::load(store)?;
+    let expired = store.expired()?;
+    let (mut packs, mut bytes) = (0, 0);
+    for device in store.devices()? {
+        for entry in store.entries(&device)?.iter().take(state.sent as usize) {
+            if !expired.covers(entry) && !store.pack_path(&entry.pack).exists() {
+                packs += 1;
+                bytes += entry.len;
+            }
+        }
+    }
+    Ok((packs, bytes))
+}
+
+/// Bytes free where the packs go.
+pub fn free_here(store: &Store) -> Result<u64> {
+    let s = rustix::fs::statvfs(store.path("packs"))?;
+    Ok(s.f_bavail.saturating_mul(s.f_frsize))
+}
+
+/// Back to this PC only: every pack of this PC in the bucket comes back
+/// here, checked against the manifest; then what this PC put in the bucket
+/// is deleted, and the bucket forgotten. With `read` the key to read, and
+/// `write` the key to write, of the bucket set.
+///
+/// Nothing in the bucket is deleted before everything is here. Stopped
+/// halfway, it can be done again: what is here already is not fetched,
+/// and the bucket is forgotten only at the end. The recorder must not run.
+pub fn leave(
+    store: &Store,
+    read: &dyn Bucket,
+    write: &dyn Bucket,
+    report: &(dyn Fn(Back) + Sync),
+) -> Result<Left> {
+    let _lock = store
+        .take()
+        .context("the recorder is running: stop it first")?;
+    ensure!(
+        store.storage()?.is_some(),
+        "the archive is not sent to a bucket"
+    );
+    let text = Zeroizing::new(fs::read_to_string(store.path("device/device.json"))?);
+    let device = Device::from_file(&text)?;
+    let id = device.public().id;
+    let entries = store.entries(device.public())?;
+    let expired = store.expired()?;
+    let packs: HashMap<String, u64> = read.list(&format!("packs/{id}/"))?.into_iter().collect();
+
+    let mut left = Left::default();
+    let mut fetch = Vec::new();
+    for entry in &entries {
+        if expired.covers(entry) || store.pack_path(&entry.pack).exists() {
+            continue;
+        }
+        match packs.get(&pack_key(entry)) {
+            Some(len) if *len == entry.len => fetch.push(entry),
+            _ => left.missing += 1,
+        }
+    }
+    let to_bytes: u64 = fetch.iter().map(|e| e.len).sum();
+    let free = free_here(store)?;
+    ensure!(
+        free >= to_bytes.saturating_add(MARGIN),
+        "{} MiB to bring back, and only {} MiB free here",
+        to_bytes >> 20,
+        free >> 20
+    );
+
+    let back = Mutex::new(Back {
+        to_fetch: fetch.len(),
+        to_bytes,
+        ..Back::default()
+    });
+    let tell = |change: &dyn Fn(&mut Back)| {
+        let mut back = back.lock().unwrap_or_else(|e| e.into_inner());
+        change(&mut back);
+        report(*back);
+    };
+    tell(&|_| {});
+    let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let next = AtomicUsize::new(0);
+    let fetch_one = |entry: &Entry| -> Result<()> {
+        let key = pack_key(entry);
+        let body = read
+            .get(&key, None)?
+            .with_context(|| format!("{key} vanished"))?;
+        ensure!(
+            body.len() as u64 == entry.len && Hash::of(&body) == entry.hash,
+            "{key} differs from the manifest"
+        );
+        write_private(&store.pack_path(&entry.pack), &body)
+    };
+    at_once(&fetch, &next, &failed, |entry| {
+        fetch_one(entry)?;
+        tell(&|b| {
+            b.fetched += 1;
+            b.bytes += entry.len;
+        });
+        Ok(())
+    });
+    if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e.context("bringing the archive back: nothing was deleted from the bucket"));
+    }
+    left.fetched = fetch.len();
+    left.bytes = to_bytes;
+
+    // Only what is here, or was meant to go, is deleted.
+    let by_key: HashMap<String, &Entry> = entries.iter().map(|e| (pack_key(e), e)).collect();
+    let mut delete: Vec<String> = Vec::new();
+    for key in packs.keys() {
+        match by_key.get(key) {
+            Some(e) if expired.covers(e) || store.pack_path(&e.pack).exists() => {
+                delete.push(key.clone());
+            }
+            _ => left.left_behind += 1,
+        }
+    }
+    for prefix in [manifests_prefix(&id), format!("epochs/{id}/")] {
+        delete.extend(read.list(&prefix)?.into_iter().map(|(key, _)| key));
+    }
+    delete.extend([retention_key(&id), certificate_key(&id)]);
+    tell(&|b| b.to_delete = delete.len());
+    let next = AtomicUsize::new(0);
+    let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    at_once(&delete, &next, &failed, |key| {
+        write.delete(key)?;
+        tell(&|b| b.deleted += 1);
+        Ok(())
+    });
+    if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e.context("emptying the bucket: everything is here, try again"));
+    }
+    // The account goes with the last of its PCs.
+    if left.left_behind == 0
+        && read.list("account/certificates/")?.is_empty()
+        && read.list("packs/")?.is_empty()
+    {
+        write.delete(account_key())?;
+    }
+    store.forget_storage()?;
+    Ok(left)
+}
+
+/// `work` on each item, `BACK_AT_ONCE` at a time, until one fails.
+fn at_once<T: Sync>(
+    items: &[T],
+    next: &AtomicUsize,
+    failed: &Mutex<Option<anyhow::Error>>,
+    work: impl Fn(&T) -> Result<()> + Sync,
+) {
+    std::thread::scope(|s| {
+        for _ in 0..BACK_AT_ONCE.min(items.len()) {
+            s.spawn(|| loop {
+                if failed.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    return;
+                }
+                let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    return;
+                };
+                if let Err(e) = work(item) {
+                    failed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert(e);
+                    return;
+                }
+            });
+        }
+    });
 }
 
 fn unix_ms() -> Result<u64> {

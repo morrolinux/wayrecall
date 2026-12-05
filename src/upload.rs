@@ -50,7 +50,8 @@ impl Upload {
                             thread_full.store(bytes >= limit, Ordering::Relaxed);
                         }
                     }
-                    let budget = until.map_or(STEP, |u| u.saturating_duration_since(Instant::now()));
+                    let budget =
+                        until.map_or(STEP, |u| u.saturating_duration_since(Instant::now()));
                     let wait = match uploader.step(budget) {
                         Ok(progress) => {
                             if failing.take().is_some() {

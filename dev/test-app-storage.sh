@@ -58,4 +58,57 @@ key Escape; sleep 1; kill $p; wait $p 2>/dev/null
 "$bin/wayrecall-app" --archive "$arch" >"$work/log" 2>&1 & p=$!; sleep 4
 click 22 978; click 880 319; shot 07-again; over 02-storage 07-again 0.01 && over 03-form 07-again 0.005; check $? "the bucket is shown again, not the form"
 click 562 627 6; shot 08-tried; over 07-again 08-tried 0.0005; check $? "the connection is tried"
-kill $p; echo "$fails failures"; [ $fails = 0 ]
+kill $p; wait $p 2>/dev/null
+s3() { # role method key-or-query
+  local id secret; eval "id=\$WAYRECALL_S3_$1_ID secret=\$WAYRECALL_S3_$1_SECRET"
+  curl -s -g --aws-sigv4 "aws:amz:$WAYRECALL_S3_REGION:s3" --user "$id:$secret" -X "$2" \
+    "$WAYRECALL_S3_ENDPOINT/$WAYRECALL_S3_BUCKET/$3"
+}
+keys() { s3 READ GET "?list-type=2&prefix=$1" | grep -o '<Key>[^<]*</Key>' | sed 's/<[^>]*>//g'; }
+device=$(basename "$(ls "$arch"/manifests/*.log)" .log); entries=$(wc -l <"$arch/manifests/$device.log")
+
+# Sending, as the recorder would: a bar under the search while much waits.
+"$bin/wayrecall-app" --archive "$arch" >"$work/log" 2>&1 & p=$!; sleep 4
+typed "$pass"; key Return; sleep 10; shot 09-waiting
+"$bin/examples/upload" "$arch" >"$work/upload.log" 2>&1 && [ -z "$(ls "$arch/packs")" ]; check $? "sent, nothing left here"
+sleep 5; shot 10-sent
+part 09-waiting 10-sent 580 58 1020 95; check $? "the bar shows while packs wait, and goes"
+
+# Back to this PC only, from the app.
+at 1430 21; sleep 1; click 1430 21 2; click 877 319; click 629 321 3; shot 11-leave
+over 10-sent 11-leave 0.01; check $? "what comes back is said"
+click 608 461 1; key Escape; shot 12-leaving
+for _ in $(seq 60); do [ -e "$arch/storage.json" ] || break; sleep 1; done; sleep 2; shot 13-left
+[ ! -e "$arch/storage.json" ] && [ ! -e "$arch/upload.json" ]; check $? "the bucket is forgotten"
+[ "$(ls "$arch/packs" | wc -l)" = "$entries" ]; check $? "every pack here ($entries)"
+[ -z "$(keys "packs/$device/")$(keys "manifests/$device/")$(keys "epochs/$device/")" ]; check $? "nothing of this PC in the bucket"
+part 10-sent 13-left 580 58 1020 110; check $? "how it went is said under the search"
+kill $p; wait $p 2>/dev/null
+"$bin/wayrecall" --archive "$arch" verify >"$work/log" 2>&1; check $? "the archive is whole"
+# A bucket set while the app is open: what leaves this PC is read from there.
+"$bin/wayrecall-app" --archive "$arch" >"$work/log" 2>&1 & p=$!; sleep 4
+typed "$pass"; key Return; sleep 10
+printf '%s\n%s\n%s\n%s\n' "$WAYRECALL_S3_WRITE_ID" "$WAYRECALL_S3_WRITE_SECRET" "$WAYRECALL_S3_READ_ID" "$WAYRECALL_S3_READ_SECRET" |
+  "$bin/wayrecall" --archive "$arch" storage set --endpoint "$WAYRECALL_S3_ENDPOINT" --bucket "$WAYRECALL_S3_BUCKET" --region "$WAYRECALL_S3_REGION" >/dev/null
+"$bin/examples/upload" "$arch" >"$work/upload.log" 2>&1 && [ -z "$(ls "$arch/packs")" ]; check $? "sent again, while the app is open"
+at 1391 21; sleep 1; click 1391 21 8; click 395 185 8; shot 14-in-session
+key Escape; sleep 2; at 1466 21; sleep 1; click 1466 21 2; typed "$pass"; key Return; sleep 10
+click 395 185 8; shot 15-unlocked-again
+over 14-in-session 15-unlocked-again 0.02; [ $? = 1 ]; check $? "read from the bucket as after unlocking again"
+kill $p; wait $p 2>/dev/null
+printf '%s\n' "$pass" | "$bin/wayrecall" --archive "$arch" storage leave >/dev/null 2>&1; check $? "back here, for the clean up"
+
+# Closed while bringing the archive back, with the service stopped: the app
+# starts it again when it opens. Here systemd is not there: it says so.
+"$bin/wayrecall-app" --archive "$arch" >"$work/log" 2>&1 & p=$!; sleep 4
+typed "$pass"; key Return; sleep 8; shot 16-plain; kill $p; wait $p 2>/dev/null
+touch "$arch/leaving"
+"$bin/wayrecall-app" --archive "$arch" >"$work/log" 2>&1 & p=$!; sleep 4
+typed "$pass"; key Return; sleep 8; shot 17-resumed; kill $p; wait $p 2>/dev/null
+part 16-plain 17-resumed 400 58 1200 110 && [ -e "$arch/leaving" ]; check $? "a cut short return restarts the service, or says why not"
+rm "$arch/leaving"
+
+for pre in "packs/$device/" "manifests/$device/" "epochs/$device/" "retention/$device" "account/certificates/$device"; do
+  for k in $(keys "$pre"); do s3 WRITE DELETE "$k"; done
+done
+echo "$fails failures"; [ $fails = 0 ]

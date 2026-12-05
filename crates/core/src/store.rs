@@ -52,7 +52,7 @@ pub(crate) fn sync_dir(path: &Path) -> Result<()> {
 }
 
 /// Whole or not at all, and durable on return.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", Id::random()?));
     let written = (|| -> Result<()> {
         let mut file = OpenOptions::new()
@@ -281,6 +281,35 @@ impl Store {
         write_json(&self.path("storage.json"), config)
     }
 
+    /// Back to this PC only: the bucket is forgotten, with what was sent.
+    pub(crate) fn forget_storage(&self) -> Result<()> {
+        for name in ["storage.json", "upload.json"] {
+            match fs::remove_file(self.path(name)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        sync_dir(&self.base)
+    }
+
+    /// Taken by whoever writes the archive: the recorder, or bringing it
+    /// back from the bucket. Released when dropped.
+    pub fn take(&self) -> Result<File> {
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.path("lock"))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("another wayrecall is already writing this archive")
+            }
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
     /// What has reached the bucket.
     pub fn upload_state(&self) -> Result<remote::State> {
         remote::State::load(self)
@@ -445,19 +474,7 @@ impl Recorder {
     /// Takes the archive for writing and repairs what a crash left behind.
     /// Returns what was repaired, for the user to know.
     pub fn open(store: Store) -> Result<(Self, Vec<String>)> {
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(store.path("lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => {
-                bail!("another wayrecall is already writing this archive")
-            }
-            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-        }
+        let lock = store.take()?;
         let text = zeroize::Zeroizing::new(fs::read_to_string(store.path("device/device.json"))?);
         let device = Device::from_file(&text)?;
         let account = store.sealed_account()?.public;
@@ -820,7 +837,10 @@ impl Reader {
             .get(&remote::pack_key(entry), range)?
             .context("missing, also from the bucket")?;
         let expected = range.map_or(entry.len, |(_, len)| len);
-        ensure!(bytes.len() as u64 == expected, "the bucket sent another size");
+        ensure!(
+            bytes.len() as u64 == expected,
+            "the bucket sent another size"
+        );
         Ok(bytes)
     }
 
@@ -962,7 +982,9 @@ impl Reader {
         let mut file = match File::open(self.store.pack_path(&entry.pack)) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 ensure!(
-                    part.at.checked_add(part.len).is_some_and(|end| end <= entry.len),
+                    part.at
+                        .checked_add(part.len)
+                        .is_some_and(|end| end <= entry.len),
                     "truncated pack"
                 );
                 return self.fetch(entry, Some((part.at, part.len)));

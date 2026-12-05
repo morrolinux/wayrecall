@@ -99,7 +99,13 @@ fn listing_goes_past_one_page() {
             s.spawn(move || chunk.iter().for_each(|k| w.put(k, b"").unwrap()));
         }
     });
-    let listed: Vec<String> = p.read.list(&p.prefix).unwrap().into_iter().map(|(k, _)| k).collect();
+    let listed: Vec<String> = p
+        .read
+        .list(&p.prefix)
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
     assert_eq!(listed, keys);
     std::thread::scope(|s| {
         for chunk in keys.chunks(100) {

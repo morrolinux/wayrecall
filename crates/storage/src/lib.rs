@@ -4,7 +4,7 @@
 
 mod sign;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -282,7 +282,10 @@ impl Bucket for S3 {
                 return Ok(found);
             }
             let next = tag(&text, "NextContinuationToken").context("listing the bucket")?;
-            ensure!(!next.is_empty() && unescape(next) != token, "the listing does not move on");
+            ensure!(
+                !next.is_empty() && unescape(next) != token,
+                "the listing does not move on"
+            );
             token = unescape(next);
         }
     }
@@ -294,6 +297,64 @@ pub fn reader(store: &Store, account: &Account) -> Result<Reader> {
     if let Some(config) = store.storage()? {
         reader.set_remote(Arc::new(S3::reader(&config, account)?));
     }
+    Ok(reader)
+}
+
+/// The bucket set now, read with the key to read: one set after unlocking
+/// is read too, and none means what is not here is missing.
+pub struct Current {
+    store: Store,
+    account: Arc<Account>,
+    /// Built for this endpoint and bucket.
+    s3: Mutex<Option<(String, String, Arc<S3>)>>,
+}
+
+impl Current {
+    pub fn new(store: &Store, account: Arc<Account>) -> Self {
+        Self {
+            store: store.clone(),
+            account,
+            s3: Mutex::new(None),
+        }
+    }
+
+    fn s3(&self) -> Result<Arc<S3>> {
+        let config = self.store.storage()?.context("missing")?;
+        let mut built = self.s3.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((endpoint, bucket, s3)) = &*built {
+            if *endpoint == config.endpoint && *bucket == config.bucket {
+                return Ok(s3.clone());
+            }
+        }
+        let s3 = Arc::new(S3::reader(&config, &self.account)?);
+        *built = Some((config.endpoint.clone(), config.bucket.clone(), s3.clone()));
+        Ok(s3)
+    }
+}
+
+impl Bucket for Current {
+    fn put(&self, _: &str, _: &[u8]) -> Result<()> {
+        bail!("the key to read does not write")
+    }
+
+    fn get(&self, key: &str, range: Option<(u64, u64)>) -> Result<Option<Vec<u8>>> {
+        self.s3()?.get(key, range)
+    }
+
+    fn delete(&self, _: &str) -> Result<()> {
+        bail!("the key to read does not delete")
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+        self.s3()?.list(prefix)
+    }
+}
+
+/// The reader of an archive that stays open: it reads from whatever bucket
+/// is set, also one set after it was made.
+pub fn following(store: &Store, account: Arc<Account>) -> Result<Reader> {
+    let mut reader = Reader::unlock(store, &account)?;
+    reader.set_remote(Arc::new(Current::new(store, account)));
     Ok(reader)
 }
 

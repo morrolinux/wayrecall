@@ -426,7 +426,7 @@ impl Open {
             let store = self.store.clone();
             self.measuring = Some(later(ctx, move || {
                 let days = crate::estimate::by_day(&store, &archive);
-                (crate::estimate::on_disk(&archive), days)
+                (crate::estimate::in_all(&store, &archive), days)
             }));
             self.measured = Some(Instant::now());
         }
@@ -463,7 +463,19 @@ pub struct App {
     /// The screens connected now, as the recorder finds them.
     probing: Option<Pending<Vec<Probed>>>,
     monitors: Vec<(String, String)>,
+    /// The archive coming back from the bucket.
+    leaving: Option<Arc<crate::transfer::Leaving>>,
+    /// How it went, and when.
+    left: Option<(Result<String, String>, Instant)>,
+    /// Closing was asked for while the archive came back: done after.
+    close_when_back: bool,
+    sending: crate::transfer::Sending,
+    /// The service started again, if bringing the archive back was cut short.
+    resuming: Option<Pending<Option<Result<String, String>>>>,
 }
+
+/// How long how bringing the archive back went is said.
+const LEFT: Duration = Duration::from_secs(60);
 
 impl App {
     pub fn new(
@@ -473,6 +485,12 @@ impl App {
         lock_after: Duration,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let resuming = {
+            let archive = archive.clone();
+            Some(later(&cc.egui_ctx, move || {
+                crate::transfer::resume(&archive)
+            }))
+        };
         Self {
             store,
             lock_after,
@@ -486,6 +504,11 @@ impl App {
             settings: None,
             probing: Some(later(&cc.egui_ctx, crate::settings::probe)),
             monitors: Vec::new(),
+            leaving: None,
+            left: None,
+            close_when_back: false,
+            sending: crate::transfer::Sending::default(),
+            resuming,
         }
     }
 
@@ -649,6 +672,34 @@ impl eframe::App for App {
         if ctx.input(|i| !i.events.is_empty()) {
             self.used = Instant::now();
         }
+        if self.leaving.is_some() {
+            // Not locked meanwhile, nor closed: the recorder is stopped.
+            self.used = Instant::now();
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_when_back = true;
+            }
+        }
+        if let Some(resumed) = take(&self.resuming) {
+            self.resuming = None;
+            if let Some(said) = resumed {
+                self.left = Some((said, Instant::now()));
+            }
+        }
+        if let Some(done) = self.leaving.as_ref().and_then(|l| l.finished()) {
+            self.leaving = None;
+            // Closed as asked, unless something went wrong: then it is said.
+            if std::mem::take(&mut self.close_when_back) && done.is_ok() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            self.left = Some((done, Instant::now()));
+            if let Some(open) = &mut self.open {
+                open.refresh();
+            }
+            if let Some(panel) = &mut self.settings {
+                panel.left(&ctx);
+            }
+        }
         if let Some(open) = &mut self.open {
             if open.player.playing() {
                 self.used = Instant::now();
@@ -674,10 +725,20 @@ impl eframe::App for App {
         }
         if let Some(open) = &mut self.open {
             open.measure(&ctx, &self.archive);
+            self.sending.look(&ctx, &self.store, &self.archive);
         }
         self.shown(ui);
         if let Some(panel) = &mut self.settings {
+            panel.set_app(self.open.is_some(), self.leaving.is_some());
             let open = panel.show(&ctx);
+            if let Some(job) = panel.take_leave() {
+                if let Some(o) = &self.open {
+                    let job = Arc::new(job);
+                    o.worker.ask(Ask::Leave(job.clone()));
+                    self.leaving = Some(job);
+                    self.left = None;
+                }
+            }
             // Changed there, and saved: shown so here at once.
             if let Some(o) = &mut self.open {
                 let p = panel.prefs();
@@ -702,7 +763,32 @@ impl App {
             return;
         };
         ctx.request_repaint_after(Duration::from_secs(5));
-        let pressed = bar(open, ui, settings);
+        let (leaving, left, sending) = (self.leaving.clone(), &self.left, &mut self.sending);
+        let closing = self.close_when_back;
+        let transfer = |ui: &mut Ui, width: f32| {
+            if let Some(leaving) = &leaving {
+                leaving.show(ui, width);
+                if closing {
+                    ui.vertical_centered(|ui| {
+                        ui.label("The app closes once the archive is back here.")
+                    });
+                }
+            } else {
+                sending.show(ui, width);
+            }
+            if let Some((said, when)) = left.as_ref().filter(|(_, w)| w.elapsed() < LEFT) {
+                ui.add_space(2.0);
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(width * 1.5);
+                    match said {
+                        Ok(text) => ui.label(text),
+                        Err(text) => ui.colored_label(ui.visuals().error_fg_color, text),
+                    };
+                });
+                ui.ctx().request_repaint_after(LEFT - when.elapsed());
+            }
+        };
+        let pressed = bar(open, ui, settings, transfer);
         if pressed.lock {
             self.lock(&ctx);
             return;
@@ -729,7 +815,13 @@ struct Pressed {
 }
 
 /// Search and filters.
-fn bar(open: &mut Open, ui: &mut Ui, settings: bool) -> Pressed {
+/// `transfer` shows what moves to or from the bucket, at a width.
+fn bar(
+    open: &mut Open,
+    ui: &mut Ui,
+    settings: bool,
+    transfer: impl FnOnce(&mut Ui, f32),
+) -> Pressed {
     let mut lock = false;
     let mut gear = false;
     egui::Panel::top("bar").show(ui, |ui| {
@@ -783,17 +875,19 @@ fn bar(open: &mut Open, ui: &mut Ui, settings: bool) -> Pressed {
             options(open, ui, field, toggle.as_ref());
         }
 
+        let field_width = field.width();
         if open.view.is_none() {
             if let Some(said) = open.summary() {
                 ui.add_space(4.0);
                 ui.vertical_centered(|ui| {
                     ui.weak(said).on_hover_text(
-                        "The days recorded and what they take on disk: all of them, \
-                         or those the search asks for",
+                        "The days recorded and what they take, on this PC and in the \
+                         bucket: all of them, or those the search asks for",
                     )
                 });
             }
         }
+        transfer(ui, field_width);
         if open.tuning {
             tune(open, ui);
         }

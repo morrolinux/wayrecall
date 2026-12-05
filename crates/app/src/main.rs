@@ -14,6 +14,7 @@ mod scene;
 mod settings;
 mod storage;
 mod times;
+mod transfer;
 mod ui;
 mod worker;
 

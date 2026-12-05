@@ -19,7 +19,7 @@ use crate::estimate;
 use crate::prefs::Prefs;
 use crate::ui::ACCENT;
 
-const UNIT: &str = "wayrecall.service";
+pub(crate) const UNIT: &str = "wayrecall.service";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -167,6 +167,31 @@ impl Panel {
 
     pub fn prefs(&self) -> &Prefs {
         &self.prefs
+    }
+
+    /// What the app is doing: whether the archive is open, and whether it is
+    /// coming back from the bucket.
+    pub fn set_app(&mut self, unlocked: bool, leaving: bool) {
+        self.storage.unlocked = unlocked;
+        self.storage.leaving = leaving;
+    }
+
+    /// Bringing the archive back, if just asked for.
+    pub fn take_leave(&mut self) -> Option<crate::transfer::Leaving> {
+        self.storage.take_leave().then(|| {
+            crate::transfer::Leaving::new(
+                self.store.clone(),
+                self.recorder.clone(),
+                self.archive.clone(),
+                self.service.installed,
+            )
+        })
+    }
+
+    /// The archive came back, or not.
+    pub fn left(&mut self, ctx: &egui::Context) {
+        self.storage.reload(ctx);
+        self.look(ctx);
     }
 
     /// Whether it stays open.
@@ -698,7 +723,7 @@ impl Panel {
 }
 
 /// Where the recorder is: where it is installed, or else wherever it is found.
-fn recorder() -> Option<PathBuf> {
+pub(crate) fn recorder() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let installed = home.map(|h| h.join(".local/bin/wayrecall"));
     let in_path = std::env::var_os("PATH")
@@ -805,7 +830,7 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
 }
 
 /// The recorder's own command, on this archive.
-fn wayrecall(recorder: &Path, archive: &Path, args: &[String]) -> Result<(), String> {
+pub(crate) fn wayrecall(recorder: &Path, archive: &Path, args: &[String]) -> Result<(), String> {
     let out = Command::new(recorder)
         .arg("--archive")
         .arg(archive)

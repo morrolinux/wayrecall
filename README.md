@@ -80,10 +80,13 @@ To keep the archive in an S3 bucket instead (Garage at home, or any S3 service),
 ```
 wayrecall storage set --endpoint https://s3.example.org --bucket wayrecall-pc --region REGION [--delay SECONDS]
 wayrecall storage check     # what the keys allow, and what that means
+wayrecall storage leave     # back to this PC only: everything comes back, then the bucket is emptied
 wayrecall storage status | verify
 ```
 
 `set` asks for two keys: one that writes, stored readable by this user only so that recording needs no unlocking, and one that reads, stored encrypted to the account. Use a bucket for each PC and keys that do only that. The recorder sends each pack when its time slot closes (or `--delay` seconds later), keys of months and manifests first, and deletes it here once the bucket confirmed it; what is already here is sent too. Reading takes from the bucket what is no longer here, and checks it as anything else. Without network, packs wait here; at 20 GiB (`--buffer`) recording pauses with a notification until they are sent. The retention deletes in the bucket too, if the key to write may delete. The bucket is then the only copy: back it up elsewhere, with keys this PC does not have. Run `service install` again after `storage set`: the service needs the network from then on. The app does the same from its gear, Storage, also while locked, and installs the service again by itself. Both keys stay on this PC, in `storage.json`: the bucket cannot keep the keys that open it. The key to read is encrypted so that only the passphrase opens it.
+
+`storage leave` brings every pack back, each checked against the manifest, and only then deletes from the bucket what this PC put there and forgets the bucket; stopped halfway, it can be run again. The recorder must be stopped meanwhile, and `service install` run again after, to take the network away. In the app: Storage, "on this PC only"; it stops the service, and installs it again without network, by itself. While much waits to be sent, or comes back, a bar under the search says how far it went; the size shown there counts what is in the bucket too.
 
 Reading commands ask for the passphrase (`--recovery` for the recovery key). What is being recorded can be read once its time slot (5 minutes; `wayrecall settings --slot 1|2|5|10`) is over or recording stops. Nothing can be kept longer than text.
 

@@ -80,6 +80,8 @@ pub enum Ask {
     Save(Found, String),
     Sound(u64, Found),
     Refresh,
+    /// Back to this PC only.
+    Leave(Arc<crate::transfer::Leaving>),
 }
 
 pub enum Answer {
@@ -296,7 +298,7 @@ impl Worker {
                 let opened = open(&store, &passphrase, painters());
                 drop(passphrase);
                 match opened {
-                    Ok((reader, readers, search, since)) => {
+                    Ok((account, reader, readers, search, since)) => {
                         let small = frames::Shared::default();
                         for (i, reader) in readers.into_iter().enumerate() {
                             let (pool, small, out) = (pictures.clone(), small.clone(), out.clone());
@@ -304,7 +306,10 @@ impl Worker {
                                 .name(format!("pictures {i}"))
                                 .spawn(move || paint(i == 0, &pool, reader, small, &out));
                         }
-                        work(&mine, &pictures, &out, reader, search, since, params);
+                        let unlocked = Unlocked { store, account };
+                        work(
+                            &mine, &pictures, &out, &unlocked, reader, search, since, params,
+                        );
                     }
                     Err(e) => out.send(Answer::Refused(format!("{e:#}"))),
                 }
@@ -346,24 +351,55 @@ struct Search {
 }
 
 /// A reader for the archive, one for each worker for pictures, and the index.
+/// Kept while unlocked: the key to read of a bucket may be wanted later.
+struct Unlocked {
+    store: Store,
+    account: Arc<Account>,
+}
+
+/// The bucket's keys, read with the account, then the work done aside.
+fn leave(unlocked: &Unlocked, job: Arc<crate::transfer::Leaving>, out: &Out) {
+    let built = (|| {
+        let config = unlocked
+            .store
+            .storage()?
+            .context("the archive is not sent to a bucket")?;
+        Ok::<_, anyhow::Error>((
+            wayrecall_storage::S3::reader(&config, &unlocked.account)?,
+            wayrecall_storage::S3::writer(&config)?,
+        ))
+    })();
+    let ctx = out.ctx.clone();
+    match built {
+        Ok((read, write)) => {
+            let _ = std::thread::Builder::new()
+                .name("leave".into())
+                .spawn(move || job.run(&read, &write, &ctx));
+        }
+        Err(e) => out.send(Answer::Trouble(format!("{e:#}"))),
+    }
+}
+
+#[allow(clippy::type_complexity)]
 fn open(
     store: &Store,
     passphrase: &str,
     painters: usize,
-) -> Result<(Reader, Vec<Reader>, Search, u64)> {
-    let account: Account = store.sealed_account()?.unlock(passphrase)?;
-    let reader = wayrecall_storage::reader(store, &account)?;
+) -> Result<(Arc<Account>, Reader, Vec<Reader>, Search, u64)> {
+    let account: Arc<Account> = Arc::new(store.sealed_account()?.unlock(passphrase)?);
+    // A bucket set while the app is open is read too.
+    let reader = wayrecall_storage::following(store, account.clone())?;
     let readers = (0..painters)
-        .map(|_| wayrecall_storage::reader(store, &account))
+        .map(|_| wayrecall_storage::following(store, account.clone()))
         .collect::<Result<_>>()?;
     let index = Index::open(&store.index_path(), &*account.index_key()?)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let since = store.retention()?.start(Level::Text, u64::try_from(now)?);
     let search = Search {
         index,
-        reader: wayrecall_storage::reader(store, &account)?,
+        reader: wayrecall_storage::following(store, account.clone())?,
     };
-    Ok((reader, readers, search, since))
+    Ok((account, reader, readers, search, since))
 }
 
 /// Newest first.
@@ -415,10 +451,12 @@ fn paint(first: bool, pool: &Pool, mut reader: Reader, small: frames::Shared, ou
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn work(
     shared: &Arc<Shared>,
     pool: &Pool,
     out: &Out,
+    unlocked: &Unlocked,
     reader: Reader,
     search: Search,
     since: u64,
@@ -456,6 +494,7 @@ fn work(
             }
             // Handed to the workers for pictures by `ask`.
             Ask::Image(..) => {}
+            Ask::Leave(job) => leave(unlocked, job, out),
             Ask::Copy(found) => match whole(catalog.reader(), &mut frames, &found) {
                 Ok(image) => out.send(Answer::Copied(image)),
                 Err(e) => out.send(Answer::Trouble(format!("copy: {e:#}"))),

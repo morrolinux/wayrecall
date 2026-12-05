@@ -174,23 +174,46 @@ pub fn estimate(input: &Input) -> Estimate {
     }
 }
 
-/// What the packs of each day take on disk, by the UTC day they were
-/// recorded in: those deleted count no more. Read without any key.
+/// What the packs of each day take, here or in the bucket, by the UTC day
+/// they were recorded in: those deleted count no more. Read without any key.
 pub fn by_day(store: &wayrecall_core::store::Store, archive: &Path) -> BTreeMap<Date, u64> {
     let mut days = BTreeMap::new();
+    // Sent, and deleted here: in the bucket, unless expired.
+    let sent = match store.storage() {
+        Ok(Some(_)) => store.upload_state().map_or(0, |s| s.sent),
+        _ => 0,
+    };
+    let expired = store.expired().unwrap_or_default();
     let devices = store.devices().unwrap_or_default();
     for device in devices {
-        for entry in store.entries(&device).unwrap_or_default() {
+        for (i, entry) in store
+            .entries(&device)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
             let Ok(day) = entry.day.parse::<Date>() else {
                 continue;
             };
             let pack = archive.join("packs").join(format!("{}.pack", entry.pack));
-            if let Ok(meta) = std::fs::metadata(pack) {
-                *days.entry(day).or_default() += meta.len();
-            }
+            let len = match std::fs::metadata(pack) {
+                Ok(meta) => meta.len(),
+                Err(_) if (i as u64) < sent && !expired.covers(entry) => entry.len,
+                Err(_) => continue,
+            };
+            *days.entry(day).or_default() += len;
         }
     }
     days
+}
+
+/// What the archive takes: its folder, and what is in the bucket.
+pub fn in_all(store: &wayrecall_core::store::Store, archive: &Path) -> u64 {
+    let away = match store.storage() {
+        Ok(Some(_)) => wayrecall_core::remote::in_bucket(store).map_or(0, |(_, bytes)| bytes),
+        _ => 0,
+    };
+    on_disk(archive) + away
 }
 
 /// What the folder takes now, all of it.
