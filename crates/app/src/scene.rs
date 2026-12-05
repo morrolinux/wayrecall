@@ -2,6 +2,7 @@
 //! was said.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Painter, Rect, Sense, Stroke,
@@ -104,6 +105,9 @@ const SAME_MS: u64 = 30_000;
 /// From this speed on, screens are shown as thumbnails: larger pictures
 /// cannot be decoded as fast as they go by.
 const THUMBS_FROM: u64 = 64;
+/// Moved by hand this recently, screens are shown small: they come at once,
+/// and the large picture only where the time stops.
+const SETTLE: Duration = Duration::from_millis(150);
 
 pub struct View {
     date: Date,
@@ -120,6 +124,11 @@ pub struct View {
     layouts: HashMap<Vec<String>, Layout>,
     problem: Option<String>,
     followed: u64,
+    /// When the time was last moved by hand.
+    moved: Option<Instant>,
+    /// The last picture shown of each screen, shown until the next one is
+    /// there rather than nothing.
+    last: HashMap<String, egui::TextureHandle>,
     /// Over this scene only.
     pub search: SearchState,
 }
@@ -139,6 +148,8 @@ impl View {
             layouts: HashMap::new(),
             problem: None,
             followed: 0,
+            moved: None,
+            last: HashMap::new(),
             search,
         }
     }
@@ -265,6 +276,7 @@ fn keys(open: &mut Open, view: &mut View, day: &Day, ui: &Ui) -> bool {
 
 fn seek(open: &mut Open, view: &mut View, at: u64) {
     view.at = at.clamp(view.scene.start, view.scene.end - 1);
+    view.moved = Some(Instant::now());
     if open.player.playing() {
         play(open, view);
     }
@@ -490,7 +502,7 @@ pub fn shot<'a>(day: &'a Day, scene: &Scene, name: &str, at: u64) -> Option<&'a 
 /// What is left of a screen at this moment: the picture, or its text.
 fn screen(
     open: &mut Open,
-    view: &View,
+    view: &mut View,
     day: &Day,
     painter: &Painter,
     rect: Rect,
@@ -521,28 +533,37 @@ fn screen(
         }
         return;
     };
-    // Too fast for anything but thumbnails; else until the large one is
-    // there, the small one.
+    // Too fast for anything but thumbnails; moved by hand, the small one
+    // until the time stops; else until the large one is there, the small one.
     let quick = open.player.speed() >= THUMBS_FROM;
+    let moving = view.moved.is_some_and(|m| m.elapsed() < SETTLE);
+    if moving {
+        painter.ctx().request_repaint_after(
+            SETTLE.saturating_sub(view.moved.map_or(SETTLE, |m| m.elapsed())),
+        );
+    }
     let large = large && !quick;
     let texture = if quick {
         open.pictures.get(&open.worker, shot, Size::Tiny)
-    } else if large {
+    } else if large && !moving {
         open.pictures
             .get(&open.worker, shot, Size::Large)
             .or_else(|| open.pictures.get(&open.worker, shot, Size::Small))
     } else {
         open.pictures.get(&open.worker, shot, Size::Small)
     };
-    let Some(texture) = texture else {
+    // Of another moment while this one comes: without what is marked on it.
+    let current = texture.is_some();
+    let Some(texture) = texture.or_else(|| view.last.get(name).cloned()) else {
         return;
     };
+    view.last.insert(name.to_owned(), texture.clone());
     let inner = ui::fit(texture.resolution_vec2(), rect);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     painter.image(texture.id(), inner, uv, Color32::WHITE);
 
     // Only where it is known to be.
-    let same = page.filter(|p| {
+    let same = page.filter(|_| current).filter(|p| {
         p.unix_ms == shot.unix_ms
             || (!shot.full && p.unix_ms <= shot.unix_ms && shot.unix_ms - p.unix_ms <= SAME_MS)
     });
