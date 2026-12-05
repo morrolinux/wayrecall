@@ -15,7 +15,7 @@ use crate::composite::{in_a_row, Edge, Layout, Placed};
 use crate::home::{color, SINCE};
 use crate::times;
 use crate::ui::{self, Open, SearchState, ACCENT};
-use crate::worker::{Ask, Size};
+use crate::worker::{Ask, Size, Want};
 
 /// Longest magnification.
 const MOST: f32 = 16.0;
@@ -544,13 +544,18 @@ fn screen(
     }
     let large = large && !quick;
     let texture = if quick {
-        open.pictures.get(&open.worker, shot, Size::Tiny)
+        open.pictures
+            .get(&open.worker, shot, Size::Tiny, Want::Scrub)
     } else if large && !moving {
         open.pictures
-            .get(&open.worker, shot, Size::Large)
-            .or_else(|| open.pictures.get(&open.worker, shot, Size::Small))
+            .get(&open.worker, shot, Size::Large, Want::Scrub)
+            .or_else(|| {
+                open.pictures
+                    .get(&open.worker, shot, Size::Small, Want::Scrub)
+            })
     } else {
-        open.pictures.get(&open.worker, shot, Size::Small)
+        open.pictures
+            .get(&open.worker, shot, Size::Small, Want::Scrub)
     };
     // Of another moment while this one comes: without what is marked on it.
     let current = texture.is_some();

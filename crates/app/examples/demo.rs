@@ -1,5 +1,8 @@
 //! An archive with made-up days, to try the app without real data: DIR.
 //! Prints the passphrase.
+//!
+//! With --like-recorder, as the recorder keeps them: one screen, a picture
+//! every 5 seconds, a reduced one at most every minute.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -57,6 +60,7 @@ struct Demo<'a> {
     font: FontRef<'a>,
     rng: Rng,
     clip: Vec<f32>,
+    like_recorder: bool,
 }
 
 impl Demo<'_> {
@@ -133,6 +137,7 @@ impl Demo<'_> {
         (title, color, words): (&str, [u8; 3], &str),
         scroll: usize,
         full: bool,
+        thin: bool,
     ) -> Result<()> {
         let words: Vec<String> = ENDINGS
             .iter()
@@ -167,8 +172,10 @@ impl Demo<'_> {
         if full {
             self.picture(at, name, &image)?;
         }
-        let small = image::imageops::thumbnail(&image, 1280, 720);
-        self.record(Level::Thin, at, "image/jpeg", name, &jpeg(&small, 60)?)?;
+        if thin {
+            let small = image::imageops::thumbnail(&image, 1280, 720);
+            self.record(Level::Thin, at, "image/jpeg", name, &jpeg(&small, 60)?)?;
+        }
         let data = text::encode(lines)?;
         self.record(Level::Text, at, text::MEDIA, name, &data)
     }
@@ -202,11 +209,15 @@ impl Demo<'_> {
     }
 
     fn day(&mut self, start: u64, kind: usize) -> Result<()> {
+        let screens = match self.like_recorder {
+            true => &SCREENS[..1],
+            false => &SCREENS[..],
+        };
         self.event(start, Event::Started)?;
         self.event(
             start,
             Event::Screens(
-                SCREENS
+                screens
                     .iter()
                     .map(|(name, place)| Screen {
                         name: (*name).into(),
@@ -219,16 +230,25 @@ impl Demo<'_> {
         let mut at = start + 1000;
         for part in 0..5 {
             let topic = (part + kind) % TOPICS.len();
-            let main = SCREENS[(part + kind) % 2].0;
+            let main = screens[(part + kind) % screens.len()].0;
             let minutes = 6 + self.rng.below(12) as u64;
             for n in 0..minutes {
                 // Kinds of days: all there, reduced only, text only.
-                for (i, (name, _)) in SCREENS.iter().enumerate() {
+                if self.like_recorder {
+                    // Scrolling a line every 5 seconds.
+                    for step in 0..12 {
+                        let now = at + n * MIN + step * 5000;
+                        let scroll = (n * 12 + step) as usize;
+                        self.screen(now, main, TOPICS[topic], scroll, kind != 1, step == 0)?;
+                    }
+                    continue;
+                }
+                for (i, (name, _)) in screens.iter().enumerate() {
                     let now = at + n * MIN;
                     if *name == main {
-                        self.screen(now, name, TOPICS[topic], n as usize, kind != 1)?;
+                        self.screen(now, name, TOPICS[topic], n as usize, kind != 1, true)?;
                     } else if n % 5 == 0 {
-                        self.screen(now + i as u64, name, ASIDE[i], 0, kind != 1)?;
+                        self.screen(now + i as u64, name, ASIDE[i], 0, kind != 1, true)?;
                     }
                 }
             }
@@ -249,6 +269,7 @@ impl Demo<'_> {
 
 fn main() -> Result<()> {
     let dir = std::env::args().nth(1).context("DIR")?;
+    let like_recorder = std::env::args().nth(2).as_deref() == Some("--like-recorder");
     let new = NewStore::create(Path::new(&dir))?;
     println!("{}", *new.credentials.passphrase);
     let store = new.commit()?;
@@ -262,6 +283,7 @@ fn main() -> Result<()> {
             include_bytes!("../../speech/tests/parigini.ogg"),
             wayrecall_audio::RATE,
         )?,
+        like_recorder,
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
     // Whole UTC days, at 8.

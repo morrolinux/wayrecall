@@ -1,14 +1,17 @@
 //! Pictures stored as video, decoded from the key picture of their pack.
 //!
-//! Small ones (cards, the strip) come in crowds from the same packs: the first
-//! asked of a screen and pack decodes them all, and keeps them reduced. A large
-//! one is asked for picture after picture while playing: one decoder stays
-//! where it was, and only goes back to a key picture when asked to go back.
+//! A large one is asked for picture after picture while playing: one decoder
+//! stays where it was, and only goes back to a key picture when asked to go
+//! back. A card at rest wants one picture of a pack, and soon: it is decoded
+//! from the key picture up to it, the ones before not made RGB. Moving over a
+//! card or through a scene asks for many of the same pack: the first decodes
+//! them all, and keeps them reduced, for every worker to find.
 //! Pictures are made RGB only when wanted, and at the size wanted or a little
 //! larger: that, not decoding, is most of the time.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use eframe::egui;
@@ -20,7 +23,7 @@ use wayrecall_view::video;
 
 /// Packs read lately, decrypted: a few MB each.
 const PACKS: usize = 6;
-/// Reduced pictures kept here, in bytes of their pixels.
+/// Reduced pictures kept, in bytes of their pixels.
 const SMALL_BYTES: usize = 300 << 20;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -29,6 +32,17 @@ struct Picture {
     screen: String,
     unix_ms: u64,
     limit: u32,
+}
+
+/// How a picture is decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// The next of those played: from where the player's decoder is.
+    Play,
+    /// Only it, soon.
+    One,
+    /// With all of its screen in its pack, kept reduced.
+    All,
 }
 
 /// One decoder, somewhere in the pictures of a screen in a pack.
@@ -40,23 +54,77 @@ struct Stream {
     next: usize,
 }
 
+/// Where the time goes, all told.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Packs read and decrypted.
+    pub packs: usize,
+    pub reading: Duration,
+    /// Pictures decoded, made RGB or not.
+    pub decoded: usize,
+    pub decoding: Duration,
+}
+
+/// Reduced pictures, the oldest forgotten first.
 #[derive(Default)]
-pub struct Frames {
-    packs: VecDeque<(Id, Arc<Vec<Record>>)>,
-    stream: Option<Stream>,
-    small: HashMap<Picture, egui::ColorImage>,
+pub struct Small {
+    images: HashMap<Picture, egui::ColorImage>,
     order: VecDeque<Picture>,
     bytes: usize,
 }
 
+impl Small {
+    fn keep(&mut self, picture: Picture, image: egui::ColorImage) {
+        if self.images.contains_key(&picture) {
+            return;
+        }
+        self.bytes += image.pixels().len() * 4;
+        self.order.push_back(picture.clone());
+        self.images.insert(picture, image);
+        while self.bytes > SMALL_BYTES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(image) = self.images.remove(&old) {
+                self.bytes -= image.pixels().len() * 4;
+            }
+        }
+    }
+}
+
+/// The reduced pictures of all the workers.
+pub type Shared = Arc<Mutex<Small>>;
+
+fn lock(small: &Shared) -> std::sync::MutexGuard<'_, Small> {
+    small.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Default)]
+pub struct Frames {
+    pub stats: Stats,
+    packs: VecDeque<(Id, Arc<Vec<Record>>)>,
+    /// The player's.
+    playing: Option<Stream>,
+    /// For a picture alone.
+    one: Option<Stream>,
+    small: Shared,
+}
+
 impl Frames {
+    pub fn new(small: Shared) -> Self {
+        Self {
+            small,
+            ..Self::default()
+        }
+    }
+
     /// No side longer than `limit`.
     pub fn image(
         &mut self,
         reader: &Reader,
         found: &Found,
         limit: u32,
-        large: bool,
+        how: How,
         scale: impl Fn(Rgb, u32) -> Result<egui::ColorImage>,
     ) -> Result<egui::ColorImage> {
         let want = Picture {
@@ -65,7 +133,7 @@ impl Frames {
             unix_ms: found.info.unix_ms,
             limit,
         };
-        if let Some(image) = self.small.get(&want) {
+        if let Some(image) = lock(&self.small).images.get(&want) {
             return Ok(image.clone());
         }
         let records = self.pack(reader, found)?;
@@ -77,9 +145,19 @@ impl Frames {
                     && r.info.unix_ms == want.unix_ms
             })
             .context("the picture is not in its pack")?;
-        if large {
-            let rgb = self.stream_to(&records, at, &want)?;
-            return scale(rgb, limit);
+        let started = Instant::now();
+        if how != How::All {
+            let slot = match how {
+                How::Play => &mut self.playing,
+                _ => &mut self.one,
+            };
+            let rgb = stream_to(slot, &mut self.stats, &records, at, &want);
+            self.stats.decoding += started.elapsed();
+            let image = scale(rgb?, limit)?;
+            if how == How::One {
+                lock(&self.small).keep(want, image.clone());
+            }
+            return Ok(image);
         }
         // All of this screen in the pack, reduced.
         let mine: Vec<Record> = records
@@ -90,28 +168,30 @@ impl Frames {
                 data: r.data.clone(),
             })
             .collect();
-        let mut failed = None;
+        let mut wanted = None;
+        let mut decoded = 0;
         video::each_picture(&mine, limit, |info, rgb| {
+            decoded += 1;
             let image = rgb.and_then(|rgb| scale(rgb, limit));
-            match image {
-                Ok(image) => self.keep(
-                    Picture {
-                        unix_ms: info.unix_ms,
-                        ..want.clone()
-                    },
-                    image,
-                ),
-                Err(e) if info.unix_ms == want.unix_ms => failed = Some(e),
-                Err(_) => {}
+            if info.unix_ms == want.unix_ms {
+                wanted = Some(
+                    image
+                        .as_ref()
+                        .map(|i| i.clone())
+                        .map_err(|e| anyhow!("{e:#}")),
+                );
+            }
+            if let Ok(image) = image {
+                let picture = Picture {
+                    unix_ms: info.unix_ms,
+                    ..want.clone()
+                };
+                lock(&self.small).keep(picture, image);
             }
         });
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        self.small
-            .get(&want)
-            .cloned()
-            .ok_or_else(|| anyhow!("the picture could not be decoded"))
+        self.stats.decoded += decoded;
+        self.stats.decoding += started.elapsed();
+        wanted.unwrap_or_else(|| Err(anyhow!("the picture could not be decoded")))
     }
 
     fn pack(&mut self, reader: &Reader, found: &Found) -> Result<Arc<Vec<Record>>> {
@@ -122,81 +202,73 @@ impl Frames {
             self.packs.push_back(pack);
             return Ok(records);
         }
+        let started = Instant::now();
         let records = Arc::new(reader.read_pack(&found.entry)?);
+        self.stats.packs += 1;
+        self.stats.reading += started.elapsed();
         self.packs.push_back((id, records.clone()));
         if self.packs.len() > PACKS {
             let (gone, _) = self.packs.pop_front().expect("more than none");
-            if self.stream.as_ref().is_some_and(|s| s.pack == gone) {
-                self.stream = None;
+            for slot in [&mut self.playing, &mut self.one] {
+                if slot.as_ref().is_some_and(|s| s.pack == gone) {
+                    *slot = None;
+                }
             }
         }
         Ok(records)
     }
+}
 
-    /// Decodes up to the record at `at`: from where the stream is, if it is
-    /// before it with no key picture in between; else from the last key.
-    fn stream_to(&mut self, records: &[Record], at: usize, want: &Picture) -> Result<Rgb> {
-        let mine = |r: &Record| r.info.media == video::MEDIA && r.info.source == want.screen;
-        let key = (0..=at)
-            .rev()
-            .find(|&i| mine(&records[i]) && records[i].info.key)
-            .context("no key picture before it in its pack")?;
-        let usable = self.stream.as_ref().is_some_and(|s| {
-            s.pack == want.pack && s.screen == want.screen && s.next > key && s.next <= at
+/// Decodes up to the record at `at`: from where the stream is, if it is
+/// before it with no key picture in between; else from the last key.
+fn stream_to(
+    slot: &mut Option<Stream>,
+    stats: &mut Stats,
+    records: &[Record],
+    at: usize,
+    want: &Picture,
+) -> Result<Rgb> {
+    let mine = |r: &Record| r.info.media == video::MEDIA && r.info.source == want.screen;
+    let key = (0..=at)
+        .rev()
+        .find(|&i| mine(&records[i]) && records[i].info.key)
+        .context("no key picture before it in its pack")?;
+    let usable = slot.as_ref().is_some_and(|s| {
+        s.pack == want.pack && s.screen == want.screen && s.next > key && s.next <= at
+    });
+    if !usable {
+        let mut decoder = match slot.take() {
+            Some(s) => s.decoder,
+            None => Decoder::new()?,
+        };
+        decoder.reset();
+        *slot = Some(Stream {
+            pack: want.pack,
+            screen: want.screen.clone(),
+            decoder,
+            next: key,
         });
-        if !usable {
-            let mut decoder = match self.stream.take() {
-                Some(mut s) => {
-                    s.decoder.reset();
-                    s.decoder
-                }
-                None => Decoder::new()?,
-            };
-            decoder.reset();
-            self.stream = Some(Stream {
-                pack: want.pack,
-                screen: want.screen.clone(),
-                decoder,
-                next: key,
-            });
-        }
-        let stream = self.stream.as_mut().expect("set above");
-        // Those before it only for what follows: not made RGB.
-        let mut decoded = Ok(());
-        for record in records[stream.next..at].iter().filter(|r| mine(r)) {
-            decoded = stream.decoder.skip(&record.data);
-            if decoded.is_err() {
-                break;
-            }
-        }
-        let rgb =
-            decoded.and_then(|()| stream.decoder.decode_within(&records[at].data, want.limit));
-        match rgb {
-            Ok(rgb) => {
-                stream.next = at + 1;
-                Ok(rgb)
-            }
-            Err(e) => {
-                self.stream = None;
-                Err(e)
-            }
+    }
+    let stream = slot.as_mut().expect("set above");
+    // Those before it only for what follows: not made RGB.
+    let mut decoded = Ok(());
+    for record in records[stream.next..at].iter().filter(|r| mine(r)) {
+        stats.decoded += 1;
+        decoded = stream.decoder.skip(&record.data);
+        if decoded.is_err() {
+            break;
         }
     }
-
-    fn keep(&mut self, picture: Picture, image: egui::ColorImage) {
-        if self.small.contains_key(&picture) {
-            return;
+    stats.decoded += 1;
+    let rgb = decoded.and_then(|()| stream.decoder.decode_within(&records[at].data, want.limit));
+    match rgb {
+        Ok(rgb) => {
+            stream.next = at + 1;
+            Ok(rgb)
         }
-        self.bytes += image.pixels().len() * 4;
-        self.order.push_back(picture.clone());
-        self.small.insert(picture, image);
-        while self.bytes > SMALL_BYTES {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(image) = self.small.remove(&old) {
-                self.bytes -= image.pixels().len() * 4;
-            }
+        Err(e) => {
+            *slot = None;
+            Err(e)
         }
     }
 }
@@ -279,29 +351,34 @@ mod tests {
                 230 - 40 * i as u8
             }
         };
-        let mut frames = Frames::default();
-        // Playing, going back, to another screen and back, by key pictures.
-        for (name, i, large) in [
-            ("A", 0, true),
-            ("A", 1, true),
-            ("A", 2, true),
-            ("A", 5, true),
-            ("A", 1, true),
-            ("B", 4, true),
-            ("A", 4, true),
-            ("B", 0, false),
-            ("B", 5, false),
-            ("A", 2, false),
-        ] {
-            let image = frames
-                .image(&reader, of(name, i), 4096, large, to_image)
-                .unwrap();
-            let got = shade(&image);
-            assert!(
-                got.abs_diff(expected(name, i)) <= 4,
-                "{name} {i}: {got}, not {}",
-                expected(name, i)
-            );
+        for small in [How::All, How::One] {
+            let mut frames = Frames::default();
+            // Playing, going back, to another screen and back, by key pictures.
+            for (name, i, large) in [
+                ("A", 0, true),
+                ("A", 1, true),
+                ("A", 2, true),
+                ("A", 5, true),
+                ("A", 1, true),
+                ("B", 4, true),
+                ("A", 4, true),
+                ("B", 0, false),
+                ("B", 5, false),
+                ("A", 2, false),
+                ("A", 5, false),
+                ("B", 3, false),
+            ] {
+                let how = if large { How::Play } else { small };
+                let image = frames
+                    .image(&reader, of(name, i), 4096, how, to_image)
+                    .unwrap();
+                let got = shade(&image);
+                assert!(
+                    got.abs_diff(expected(name, i)) <= 4,
+                    "{name} {i}: {got}, not {}",
+                    expected(name, i)
+                );
+            }
         }
     }
 }

@@ -15,7 +15,7 @@ use crate::prefs::Prefs;
 use crate::scene::View;
 use crate::settings::{later, take, Pending, Probed};
 use crate::times;
-use crate::worker::{Answer, Ask, Key, Size, Worker};
+use crate::worker::{Answer, Ask, Key, Size, Want, Worker};
 
 pub const ACCENT: Color32 = Color32::from_rgb(255, 170, 60);
 /// Textures kept: some hundred megabytes at most.
@@ -46,24 +46,45 @@ pub struct Pictures {
     /// With when it was last used.
     ready: HashMap<Key, (Option<TextureHandle>, u64)>,
     clock: u64,
-    asked: HashSet<Key>,
+    asked: HashMap<Key, Want>,
 }
 
 impl Pictures {
-    /// Asks for it if it is not there.
-    pub fn get(&mut self, worker: &Worker, shot: &Shot, size: Size) -> Option<TextureHandle> {
+    /// Asks for it if it is not there, or asks again if it was asked for as
+    /// seen later and is wanted now.
+    pub fn get(
+        &mut self,
+        worker: &Worker,
+        shot: &Shot,
+        size: Size,
+        want: Want,
+    ) -> Option<TextureHandle> {
         let key = key(&shot.found, size);
         if let Some((texture, used)) = self.ready.get_mut(&key) {
             self.clock += 1;
             *used = self.clock;
             return texture.clone();
         }
-        if self.asked.insert(key.clone()) {
-            if let Some(given_up) = worker.ask(Ask::Image(key, shot.found.clone())) {
+        let sooner = match self.asked.get(&key) {
+            None => true,
+            Some(Want::Near) => want != Want::Near,
+            Some(_) => false,
+        };
+        if sooner {
+            self.asked.insert(key.clone(), want);
+            if let Some(given_up) = worker.ask(Ask::Image(key, shot.found.clone(), want)) {
                 self.asked.remove(&given_up);
             }
         }
         None
+    }
+
+    /// If it is there, without asking for it.
+    pub fn ready(&mut self, shot: &Shot, size: Size) -> Option<TextureHandle> {
+        let (texture, used) = self.ready.get_mut(&key(&shot.found, size))?;
+        self.clock += 1;
+        *used = self.clock;
+        texture.clone()
     }
 
     fn put(&mut self, ctx: &egui::Context, key: Key, image: Option<egui::ColorImage>) {
@@ -84,7 +105,7 @@ impl Pictures {
     }
 }
 
-fn key(found: &Found, size: Size) -> Key {
+pub(crate) fn key(found: &Found, size: Size) -> Key {
     Key {
         pack: found.entry.pack.to_string(),
         unix_ms: found.info.unix_ms,

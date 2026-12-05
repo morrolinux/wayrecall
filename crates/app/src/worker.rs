@@ -1,7 +1,7 @@
 //! Keys, decryption and decoding, away from the user interface. Dropping the
 //! worker drops the keys.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,7 +15,7 @@ use wayrecall_index::Index;
 use wayrecall_view::{self as view, Catalog, Day, Filter, Match, Params, Scene, SceneHit};
 use zeroize::Zeroizing;
 
-use crate::frames::Frames;
+use crate::frames::{self, Frames, How};
 use crate::times;
 
 /// A picture: which one, and how large it has to be.
@@ -46,8 +46,22 @@ impl Size {
     }
 }
 
+/// What a picture is for: how soon it is wanted, and so how it is decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Want {
+    /// On a card at rest: seen now, alone.
+    Rest,
+    /// On a card just out of sight: seen soon, if nothing is seen now.
+    Near,
+    /// One of many moments of the same pack: moving over a card, or through
+    /// a scene.
+    Scrub,
+}
+
 /// Pictures waiting: what was visible long ago is not wanted any more.
 const MAX_WAITING: usize = 120;
+/// Pictures of cards out of sight, waiting.
+const MAX_NEAR: usize = 200;
 /// No screen is larger: whatever is, is not decoded.
 const MAX_SIDE: u32 = 16_384;
 const MAX_ALLOC: u64 = 1 << 30;
@@ -58,7 +72,7 @@ pub enum Ask {
     Day(Date),
     Params(Params),
     Search(u64, String, Filter),
-    Image(Key, Found),
+    Image(Key, Found, Want),
     /// The whole picture, to the clipboard.
     Copy(Found),
     /// The picture as it was recorded, to a file chosen by the user, with
@@ -100,32 +114,139 @@ impl Shared {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// What was asked last for pictures, as that is what is visible now; but
-    /// everything else before any picture.
     fn next(&self) -> Option<Ask> {
         let mut queue = self.lock();
         loop {
             if queue.stopping {
                 return None;
             }
-            let first = queue
-                .asked
-                .iter()
-                .position(|a| !matches!(a, Ask::Image(..)));
-            let ask = match first {
-                Some(i) => queue.asked.remove(i),
-                None => queue.asked.pop_back(),
-            };
-            if ask.is_some() {
-                return ask;
+            if let Some(ask) = queue.asked.pop_front() {
+                return Some(ask);
             }
             queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
 
+struct Job {
+    key: Key,
+    found: Found,
+    want: Want,
+}
+
+/// A pack's screen decoded whole, at a size.
+type Whole = (String, String, Size);
+
+impl Job {
+    /// What it waits for if that is being decoded.
+    fn whole(&self) -> Option<Whole> {
+        let k = &self.key;
+        (self.want == Want::Scrub && k.size != Size::Large && is_video(&self.found))
+            .then(|| (k.pack.clone(), k.screen.clone(), k.size))
+    }
+
+    fn how(&self) -> How {
+        match (self.key.size, self.want) {
+            (Size::Large, _) => How::Play,
+            (_, Want::Scrub) => How::All,
+            _ => How::One,
+        }
+    }
+}
+
+/// Pictures waiting, by how soon they are wanted.
+#[derive(Default)]
+struct Lanes {
+    /// Large ones, for the first worker alone: its decoder follows the player.
+    playing: VecDeque<Job>,
+    /// Seen now: the last asked first.
+    shown: VecDeque<Job>,
+    /// Seen soon: the nearest, asked first, first.
+    near: VecDeque<Job>,
+    /// Being decoded whole.
+    whole: HashSet<Whole>,
+    /// Waiting for one of those, that will have decoded them too.
+    parked: Vec<Job>,
+    /// Counts the times the archive was read again.
+    refreshed: u64,
+    stopping: bool,
+}
+
+impl Lanes {
+    /// The first worker plays, and leaves what is not seen to the others.
+    fn take(&mut self, first: bool) -> Option<(Job, Option<Whole>)> {
+        if first {
+            if let Some(job) = self.playing.pop_back() {
+                return Some((job, None));
+            }
+        }
+        while let Some(job) = self.shown.pop_back() {
+            let Some(whole) = job.whole() else {
+                return Some((job, None));
+            };
+            if self.whole.contains(&whole) {
+                self.parked.push(job);
+                continue;
+            }
+            self.whole.insert(whole.clone());
+            return Some((job, Some(whole)));
+        }
+        if first {
+            return None;
+        }
+        self.near.pop_front().map(|job| (job, None))
+    }
+
+    /// Those that waited for it are found now.
+    fn done(&mut self, whole: &Whole) {
+        self.whole.remove(whole);
+        let (ready, still) = std::mem::take(&mut self.parked)
+            .into_iter()
+            .partition(|j| j.whole().as_ref() == Some(whole));
+        self.parked = still;
+        self.shown.extend::<Vec<Job>>(ready);
+    }
+}
+
+#[derive(Default)]
+struct Pool {
+    lanes: Mutex<Lanes>,
+    wake: Condvar,
+}
+
+impl Pool {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Lanes> {
+        self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A picture that is given up for this, if any.
+    fn ask(&self, job: Job) -> Option<Key> {
+        let mut lanes = self.lock();
+        let (lane, most) = match (job.key.size, job.want) {
+            (Size::Large, _) => (&mut lanes.playing, MAX_WAITING),
+            (_, Want::Near) => (&mut lanes.near, MAX_NEAR),
+            _ => (&mut lanes.shown, MAX_WAITING),
+        };
+        lane.push_back(job);
+        let given_up = (lane.len() > most)
+            .then(|| lane.pop_front())
+            .flatten()
+            .map(|j| j.key);
+        self.wake.notify_all();
+        given_up
+    }
+}
+
+/// Workers for pictures: as many as there are cores to spare, up to a few.
+fn painters() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get() / 2)
+        .clamp(2, 4)
+}
+
 pub struct Worker {
     shared: Arc<Shared>,
+    pool: Arc<Pool>,
     answers: mpsc::Receiver<Answer>,
 }
 
@@ -135,6 +256,13 @@ impl Drop for Worker {
         queue.stopping = true;
         queue.asked.clear();
         self.shared.wake.notify_all();
+        drop(queue);
+        let mut lanes = self.pool.lock();
+        *lanes = Lanes {
+            stopping: true,
+            ..Lanes::default()
+        };
+        self.pool.wake.notify_all();
     }
 }
 
@@ -159,25 +287,40 @@ impl Worker {
         params: Params,
     ) -> Result<Self> {
         let shared = Arc::new(Shared::default());
+        let pool = Arc::new(Pool::default());
         let (tx, answers) = mpsc::channel();
-        let (out, mine) = (Out { tx, ctx }, shared.clone());
+        let (out, mine, pictures) = (Out { tx, ctx }, shared.clone(), pool.clone());
         std::thread::Builder::new()
             .name("archive".into())
             .spawn(move || {
-                let opened = open(&store, &passphrase);
+                let opened = open(&store, &passphrase, painters());
                 drop(passphrase);
                 match opened {
-                    Ok((reader, search, since)) => {
-                        work(&mine, &out, reader, search, since, params);
+                    Ok((reader, readers, search, since)) => {
+                        let small = frames::Shared::default();
+                        for (i, reader) in readers.into_iter().enumerate() {
+                            let (pool, small, out) = (pictures.clone(), small.clone(), out.clone());
+                            let _ = std::thread::Builder::new()
+                                .name(format!("pictures {i}"))
+                                .spawn(move || paint(i == 0, &pool, reader, small, &out));
+                        }
+                        work(&mine, &pictures, &out, reader, search, since, params);
                     }
                     Err(e) => out.send(Answer::Refused(format!("{e:#}"))),
                 }
             })?;
-        Ok(Self { shared, answers })
+        Ok(Self {
+            shared,
+            pool,
+            answers,
+        })
     }
 
     /// A picture that is given up for this, if any.
     pub fn ask(&self, ask: Ask) -> Option<Key> {
+        if let Ask::Image(key, found, want) = ask {
+            return self.pool.ask(Job { key, found, want });
+        }
         let mut queue = self.shared.lock();
         // Only the last search matters.
         if matches!(ask, Ask::Search(..)) {
@@ -188,15 +331,7 @@ impl Worker {
         }
         queue.asked.push_back(ask);
         self.shared.wake.notify_one();
-        let is_image = |a: &Ask| matches!(a, Ask::Image(..));
-        if queue.asked.iter().filter(|a| is_image(a)).count() <= MAX_WAITING {
-            return None;
-        }
-        let oldest = queue.asked.iter().position(is_image)?;
-        match queue.asked.remove(oldest) {
-            Some(Ask::Image(key, _)) => Some(key),
-            _ => None,
-        }
+        None
     }
 
     pub fn answers(&self) -> Vec<Answer> {
@@ -210,9 +345,17 @@ struct Search {
     reader: Reader,
 }
 
-fn open(store: &Store, passphrase: &str) -> Result<(Reader, Search, u64)> {
+/// A reader for the archive, one for each worker for pictures, and the index.
+fn open(
+    store: &Store,
+    passphrase: &str,
+    painters: usize,
+) -> Result<(Reader, Vec<Reader>, Search, u64)> {
     let account: Account = store.sealed_account()?.unlock(passphrase)?;
     let reader = Reader::unlock(store, &account)?;
+    let readers = (0..painters)
+        .map(|_| Reader::unlock(store, &account))
+        .collect::<Result<_>>()?;
     let index = Index::open(&store.index_path(), &*account.index_key()?)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let since = store.retention()?.start(Level::Text, u64::try_from(now)?);
@@ -220,11 +363,11 @@ fn open(store: &Store, passphrase: &str) -> Result<(Reader, Search, u64)> {
         index,
         reader: Reader::unlock(store, &account)?,
     };
-    Ok((reader, search, since))
+    Ok((reader, readers, search, since))
 }
 
 /// Newest first.
-fn dates(reader: &Reader) -> Vec<Date> {
+pub(crate) fn dates(reader: &Reader) -> Vec<Date> {
     let mut dates: Vec<Date> = reader
         .days(&Level::ALL)
         .iter()
@@ -236,8 +379,45 @@ fn dates(reader: &Reader) -> Vec<Date> {
     dates
 }
 
+/// Pictures, one after the other, as soon as they are wanted.
+fn paint(first: bool, pool: &Pool, mut reader: Reader, small: frames::Shared, out: &Out) {
+    let mut frames = Frames::new(small);
+    let mut refreshed = 0;
+    loop {
+        let (job, whole, now) = {
+            let mut lanes = pool.lock();
+            loop {
+                if lanes.stopping {
+                    return;
+                }
+                if let Some((job, whole)) = lanes.take(first) {
+                    break (job, whole, lanes.refreshed);
+                }
+                lanes = pool.wake.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        // New packs are listed before pictures of them are asked for.
+        if now != refreshed {
+            refreshed = now;
+            if let Err(e) = reader.refresh() {
+                out.send(Answer::Trouble(format!("{e:#}")));
+            }
+        }
+        let image = picture(&reader, &mut frames, &job.found, &job.key, job.how());
+        if let Err(e) = &image {
+            out.send(Answer::Trouble(format!("picture: {e:#}")));
+        }
+        out.send(Answer::Image(job.key, image.ok()));
+        if let Some(whole) = whole {
+            pool.lock().done(&whole);
+            pool.wake.notify_all();
+        }
+    }
+}
+
 fn work(
     shared: &Arc<Shared>,
+    pool: &Pool,
     out: &Out,
     reader: Reader,
     search: Search,
@@ -256,6 +436,8 @@ fn work(
                 if let Err(e) = catalog.refresh() {
                     out.send(Answer::Trouble(format!("{e:#}")));
                 }
+                // The workers for pictures read it again before their next.
+                pool.lock().refreshed += 1;
                 let _ = index.send(Query::Update);
                 out.send(Answer::Unlocked(dates(catalog.reader())));
             }
@@ -272,13 +454,8 @@ fn work(
                     .map_err(|e| format!("{e:#}"));
                 out.send(Answer::Results(id, results));
             }
-            Ask::Image(key, found) => {
-                let image = picture(catalog.reader(), &mut frames, &found, &key);
-                if let Err(e) = &image {
-                    out.send(Answer::Trouble(format!("picture: {e:#}")));
-                }
-                out.send(Answer::Image(key, image.ok()));
-            }
+            // Handed to the workers for pictures by `ask`.
+            Ask::Image(..) => {}
             Ask::Copy(found) => match whole(catalog.reader(), &mut frames, &found) {
                 Ok(image) => out.send(Answer::Copied(image)),
                 Err(e) => out.send(Answer::Trouble(format!("copy: {e:#}"))),
@@ -399,15 +576,16 @@ fn is_video(found: &Found) -> bool {
 }
 
 /// Verified before it is decoded, and decoded within limits.
-fn picture(
+pub(crate) fn picture(
     reader: &Reader,
     frames: &mut Frames,
     found: &Found,
     key: &Key,
+    how: How,
 ) -> Result<egui::ColorImage> {
     let limit = key.size.limit();
     if is_video(found) {
-        return frames.image(reader, found, limit, key.size == Size::Large, from_video);
+        return frames.image(reader, found, limit, how, from_video);
     }
     let record = reader.read(found)?;
     decode(&record.data, limit)
@@ -416,7 +594,7 @@ fn picture(
 /// The whole picture.
 fn whole(reader: &Reader, frames: &mut Frames, found: &Found) -> Result<egui::ColorImage> {
     if is_video(found) {
-        return frames.image(reader, found, MAX_SIDE, true, from_video);
+        return frames.image(reader, found, MAX_SIDE, How::Play, from_video);
     }
     decode(&reader.read(found)?.data, MAX_SIDE)
 }

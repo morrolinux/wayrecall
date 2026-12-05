@@ -1,5 +1,7 @@
 //! Looks through what was recorded. Captures nothing, and has no network.
 
+#[cfg(test)]
+mod bench;
 mod chrome;
 mod composite;
 mod estimate;

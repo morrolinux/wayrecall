@@ -4,13 +4,14 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, Ui,
 };
 use jiff::civil::Date;
-use wayrecall_view::{printable, Day, Scene, SceneHit};
+use wayrecall_view::{printable, Day, Scene, SceneHit, Shot};
 
 use crate::composite::{Layout, Placed};
+use crate::prefs::Prefs;
 use crate::scene::View;
 use crate::times;
 use crate::ui::{self, Open, ACCENT};
-use crate::worker::Size;
+use crate::worker::{Size, Want};
 
 const CARD: egui::Vec2 = vec2(250.0, 190.0);
 const PICTURE: f32 = 141.0;
@@ -103,11 +104,15 @@ fn timeline(open: &mut Open, ui: &mut Ui) -> Option<Chosen> {
     let output = area.show_viewport(ui, |ui, viewport| {
         ui.set_height(heights.iter().sum());
         let origin = ui.min_rect().left_top();
+        // A screen further either way is got ready, the one below first.
+        let near = viewport.expand2(vec2(0.0, viewport.height()));
+        let seen = |top: f32, bottom: f32, area: Rect| bottom >= area.top() && top <= area.bottom();
+        let mut later = Vec::new();
         let mut y = 0.0;
         for (date, height) in dates.iter().zip(&heights) {
             let top = y;
             y += height;
-            if y < viewport.top() || top > viewport.bottom() {
+            if !seen(top, y, near) {
                 continue;
             }
             open.want_day(*date);
@@ -138,7 +143,10 @@ fn timeline(open: &mut Open, ui: &mut Ui) -> Option<Chosen> {
                     (i % columns) as f32 * (CARD.x + SPACE),
                     top + TITLE + (i / columns) as f32 * (CARD.y + SPACE),
                 );
-                if place.y + CARD.y < viewport.top() || place.y > viewport.bottom() {
+                if !seen(place.y, place.y + CARD.y, viewport) {
+                    if seen(place.y, place.y + CARD.y, near) {
+                        later.push((place.y < viewport.top(), data.clone(), scene.clone()));
+                    }
                     continue;
                 }
                 let rect = Rect::from_min_size(origin + place, CARD);
@@ -151,6 +159,11 @@ fn timeline(open: &mut Open, ui: &mut Ui) -> Option<Chosen> {
                     });
                 }
             }
+        }
+        // Below, then above, each from the nearest.
+        let (above, below): (Vec<_>, Vec<_>) = later.into_iter().partition(|(up, _, _)| *up);
+        for (_, day, scene) in below.iter().chain(above.iter().rev()) {
+            get_ready(open, day, scene);
         }
     });
     let mut start = 0.0;
@@ -265,11 +278,9 @@ fn card(
     let on_screen = best.filter(shown);
     let mut at = match best {
         Some(m) => m.first.clamp(scene.start, scene.end - 1),
-        None => scene
-            .cover
-            .and_then(|i| day.shots.get(i))
-            .map_or(scene.start, |s| s.unix_ms),
+        None => resting(day, scene),
     };
+    let rest = at;
     // Moving over a card goes through the scene.
     let mut progress = None;
     if let Some(pointer) = response.hover_pos().filter(|_| hit.is_none()) {
@@ -282,6 +293,11 @@ fn card(
         let said = day.said.iter().find(|s| scene.contains(s.unix_ms));
         said.map(|s| printable(&s.text))
     });
+    let at = Moment {
+        at,
+        rest,
+        moving: progress.is_some(),
+    };
     match on_screen {
         // Where the words are.
         Some(m) => screen(
@@ -300,18 +316,8 @@ fn card(
         }
         // All of them: which one matters cannot be told.
         None => {
-            let mut placed = crate::scene::placed(day, scene, at);
-            let wanted = |p: &Placed| open.prefs.shows(&p.name);
-            // With none of them, as on another PC, all.
-            if placed.iter().any(wanted) {
-                placed.retain(wanted);
-            }
-            let layout = Layout::new(placed);
+            let (layout, size) = card_screens(&open.prefs, day, scene, at.at);
             let whole = layout.area(picture.shrink(2.0));
-            let size = match layout.screens.len() {
-                1 => Size::Small,
-                _ => Size::Tiny,
-            };
             for s in &layout.screens {
                 let place = layout.rect(s, whole).shrink(0.5);
                 screen(open, &painter, place, day, scene, &s.name, at, size);
@@ -411,7 +417,17 @@ fn card(
     }
     response
         .clicked()
-        .then(|| (at, on_screen.map(|m| m.source.clone())))
+        .then(|| (at.at, on_screen.map(|m| m.source.clone())))
+}
+
+/// The moment a card shows.
+#[derive(Clone, Copy)]
+struct Moment {
+    at: u64,
+    /// Where it stops when the pointer is not on it.
+    rest: u64,
+    /// With the pointer on it.
+    moving: bool,
 }
 
 /// One screen of a card: its picture, or else its text.
@@ -423,32 +439,92 @@ fn screen(
     day: &Day,
     scene: &Scene,
     name: &str,
-    at: u64,
+    at: Moment,
     size: Size,
 ) {
     painter.rect_filled(rect, 1.0, Color32::from_gray(24));
-    let Some(mut shot) = crate::scene::shot(day, scene, name, at) else {
+    // At rest, the quickest there is; moving, every moment.
+    let reduced = size == Size::Tiny || !at.moving;
+    let want = if at.moving { Want::Scrub } else { Want::Rest };
+    let Some(shot) = card_shot(day, scene, name, at.at, reduced) else {
         let since = scene.start.saturating_sub(SINCE);
-        if let Some(page) = day.page_at(name, at, since) {
+        if let Some(page) = day.page_at(name, at.at, since) {
             crate::scene::skeleton(painter, rect, page, None, &[]);
         }
         return;
     };
-    // The reduced one of about the same time is quicker to decode.
-    if size == Size::Tiny {
-        let near = day
-            .shots_in(shot.unix_ms.saturating_sub(NEAR), shot.unix_ms + NEAR)
-            .iter()
-            .filter(|s| s.screen == name && !s.full);
-        if let Some(thin) = near.min_by_key(|s| s.unix_ms.abs_diff(shot.unix_ms)) {
-            shot = thin;
-        }
-    }
-    if let Some(texture) = open.pictures.get(&open.worker, shot, size) {
+    let texture = open
+        .pictures
+        .get(&open.worker, shot, size, want)
+        .or_else(|| {
+            // While it comes, the one at rest.
+            let resting = card_shot(day, scene, name, at.rest, true)?;
+            open.pictures.ready(resting, size)
+        });
+    if let Some(texture) = texture {
         let inner = ui::fit(texture.resolution_vec2(), rect);
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         painter.image(texture.id(), inner, uv, Color32::WHITE);
     }
+}
+
+/// Asks for the pictures of a card not seen yet, as it will show them.
+fn get_ready(open: &mut Open, day: &Day, scene: &Scene) {
+    let at = resting(day, scene);
+    let (layout, size) = card_screens(&open.prefs, day, scene, at);
+    for s in &layout.screens {
+        if let Some(shot) = card_shot(day, scene, &s.name, at, true) {
+            open.pictures.get(&open.worker, shot, size, Want::Near);
+        }
+    }
+}
+
+/// The screens of a card with nothing found on it, and the size of their
+/// pictures.
+pub fn card_screens(prefs: &Prefs, day: &Day, scene: &Scene, at: u64) -> (Layout, Size) {
+    let mut placed = crate::scene::placed(day, scene, at);
+    let wanted = |p: &Placed| prefs.shows(&p.name);
+    // With none of them, as on another PC, all.
+    if placed.iter().any(wanted) {
+        placed.retain(wanted);
+    }
+    let layout = Layout::new(placed);
+    let size = match layout.screens.len() {
+        1 => Size::Small,
+        _ => Size::Tiny,
+    };
+    (layout, size)
+}
+
+/// The picture of a screen on a card; with `reduced`, the reduced one of
+/// about the same time, which is quicker to decode, if there is one.
+pub fn card_shot<'a>(
+    day: &'a Day,
+    scene: &Scene,
+    name: &str,
+    at: u64,
+    reduced: bool,
+) -> Option<&'a Shot> {
+    let shot = crate::scene::shot(day, scene, name, at)?;
+    if !reduced {
+        return Some(shot);
+    }
+    let near = day
+        .shots_in(shot.unix_ms.saturating_sub(NEAR), shot.unix_ms + NEAR)
+        .iter()
+        .filter(|s| s.screen == name && !s.full);
+    Some(
+        near.min_by_key(|s| s.unix_ms.abs_diff(shot.unix_ms))
+            .unwrap_or(shot),
+    )
+}
+
+/// Where a card stops when the pointer is not on it.
+pub fn resting(day: &Day, scene: &Scene) -> u64 {
+    scene
+        .cover
+        .and_then(|i| day.shots.get(i))
+        .map_or(scene.start, |s| s.unix_ms)
 }
 
 /// Close enough, on a card.
