@@ -71,7 +71,16 @@ pub fn to_yuv(rgb: &[u8], stride: usize, width: usize, height: usize) -> Yuv {
     Yuv { y, u, v }
 }
 
-/// Planes with their strides, chroma at half size, to packed RGB.
+#[inline(always)]
+fn pixel(out: &mut [u8; 3], y: i32, cu: i32, cv: i32) {
+    let l = y << 16;
+    out[0] = clamp((l + RV * cv + HALF) >> 16);
+    out[1] = clamp((l + GU * cu + GV * cv + HALF) >> 16);
+    out[2] = clamp((l + BU * cu + HALF) >> 16);
+}
+
+/// Planes with their strides, chroma at half size, to packed RGB; the width
+/// is even.
 #[allow(clippy::too_many_arguments)]
 pub fn to_rgb(
     y: &[u8],
@@ -83,22 +92,82 @@ pub fn to_rgb(
     height: usize,
 ) -> Vec<u8> {
     let mut out = vec![0u8; width * height * 3];
-    for row in 0..height {
+    for (row, line) in out.chunks_exact_mut(width * 3).enumerate() {
         let ys = &y[row * y_stride..][..width];
-        let us = &u[(row / 2) * uv_stride..];
-        let vs = &v[(row / 2) * uv_stride..];
-        let line = &mut out[row * width * 3..][..width * 3];
-        for col in 0..width {
-            let l = i32::from(ys[col]) << 16;
-            let cu = i32::from(us[col / 2]) - 128;
-            let cv = i32::from(vs[col / 2]) - 128;
-            let p = &mut line[col * 3..][..3];
-            p[0] = clamp((l + RV * cv + HALF) >> 16);
-            p[1] = clamp((l + GU * cu + GV * cv + HALF) >> 16);
-            p[2] = clamp((l + BU * cu + HALF) >> 16);
+        let us = &u[(row / 2) * uv_stride..][..width / 2];
+        let vs = &v[(row / 2) * uv_stride..][..width / 2];
+        // Two pixels a chroma sample.
+        let pairs = line.as_chunks_mut::<6>().0;
+        for (((p, l), cu), cv) in pairs.iter_mut().zip(ys.as_chunks::<2>().0).zip(us).zip(vs) {
+            let (cu, cv) = (i32::from(*cu) - 128, i32::from(*cv) - 128);
+            let (a, b) = p.split_at_mut(3);
+            pixel(a.try_into().expect("3"), i32::from(l[0]), cu, cv);
+            pixel(b.try_into().expect("3"), i32::from(l[1]), cu, cv);
         }
     }
     out
+}
+
+/// As `to_rgb`, made `factor` times smaller on each side: each pixel the
+/// average of a square of them (a last part row or column is left out).
+#[allow(clippy::too_many_arguments)]
+pub fn to_rgb_reduced(
+    y: &[u8],
+    y_stride: usize,
+    u: &[u8],
+    v: &[u8],
+    uv_stride: usize,
+    width: usize,
+    height: usize,
+    factor: usize,
+) -> (Vec<u8>, usize, usize) {
+    if factor <= 1 {
+        return (
+            to_rgb(y, y_stride, u, v, uv_stride, width, height),
+            width,
+            height,
+        );
+    }
+    let (w, h) = ((width / factor).max(1), (height / factor).max(1));
+    let f = factor.min(width).min(height);
+    // Chroma squares: half as large, at least one sample.
+    let cf = f.div_ceil(2);
+    // Averages by multiplying: 16 fractional bits, sums of 255 at most each.
+    let (n, cn) = (65536 / (f * f) as u32, 65536 / (cf * cf) as u32);
+    let mut out = vec![0u8; w * h * 3];
+    // Sums of the rows of a band, per column.
+    let mut ysum = vec![0u32; w * f];
+    let (mut usum, mut vsum) = (vec![0u32; w], vec![0u32; w]);
+    for (row, line) in out.chunks_exact_mut(w * 3).enumerate() {
+        ysum.fill(0);
+        for r in row * f..row * f + f {
+            for (s, l) in ysum.iter_mut().zip(&y[r * y_stride..][..w * f]) {
+                *s += u32::from(*l);
+            }
+        }
+        usum.fill(0);
+        vsum.fill(0);
+        let c0 = (row * f) / 2;
+        for r in c0..c0 + cf {
+            let (us, vs) = (&u[r * uv_stride..], &v[r * uv_stride..]);
+            for col in 0..w {
+                let x = (col * f) / 2;
+                usum[col] += us[x..x + cf].iter().map(|&c| u32::from(c)).sum::<u32>();
+                vsum[col] += vs[x..x + cf].iter().map(|&c| u32::from(c)).sum::<u32>();
+            }
+        }
+        for (col, p) in line.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let l: u32 = ysum[col * f..][..f].iter().sum();
+            let round = |sum: u32, by: u32| ((sum * by + HALF as u32) >> 16) as i32;
+            pixel(
+                p,
+                round(l, n),
+                round(usum[col], cn) - 128,
+                round(vsum[col], cn) - 128,
+            );
+        }
+    }
+    (out, w, h)
 }
 
 #[cfg(test)]
@@ -121,5 +190,31 @@ mod tests {
                 assert!(a.abs_diff(*b) <= 1, "{rgb:?} came back as {:?}", &back[..3]);
             }
         }
+    }
+
+    #[test]
+    fn reduced_is_the_average() {
+        // Left half black, right half white, 12 x 6: by 3, 4 x 2.
+        let pixels: Vec<u8> = (0..6 * 12)
+            .flat_map(|i| if i % 12 < 6 { [0u8; 3] } else { [255; 3] })
+            .collect();
+        let yuv = to_yuv(&pixels, 12 * 3, 12, 6);
+        let (back, w, h) = to_rgb_reduced(&yuv.y, 12, &yuv.u, &yuv.v, 6, 12, 6, 3);
+        assert_eq!((w, h), (4, 2));
+        let row: Vec<u8> = back[..4 * 3].iter().step_by(3).copied().collect();
+        assert!(
+            row[0] <= 1 && row[1] <= 1 && row[2] >= 254 && row[3] >= 254,
+            "{row:?}"
+        );
+        // Grey where the square takes both.
+        let (back, w, _) = to_rgb_reduced(&yuv.y, 12, &yuv.u, &yuv.v, 6, 12, 6, 4);
+        assert_eq!(w, 3);
+        assert!(back[3].abs_diff(128) <= 2, "{}", back[3]);
+        // By one, as it was.
+        let full = to_rgb(&yuv.y, 12, &yuv.u, &yuv.v, 6, 12, 6);
+        assert_eq!(
+            to_rgb_reduced(&yuv.y, 12, &yuv.u, &yuv.v, 6, 12, 6, 1).0,
+            full
+        );
     }
 }

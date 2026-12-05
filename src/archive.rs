@@ -710,7 +710,7 @@ fn export_video(
             }
         };
         let mut failed = None;
-        wayrecall_view::video::each_picture(&records, |info, rgb| {
+        wayrecall_view::video::each_picture(&records, u32::MAX, |info, rgb| {
             let Some(wanted) = video.iter().find(|w| {
                 w.entry.pack == f.entry.pack
                     && w.info.unix_ms == info.unix_ms

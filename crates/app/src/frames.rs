@@ -4,6 +4,8 @@
 //! asked of a screen and pack decodes them all, and keeps them reduced. A large
 //! one is asked for picture after picture while playing: one decoder stays
 //! where it was, and only goes back to a key picture when asked to go back.
+//! Pictures are made RGB only when wanted, and at the size wanted or a little
+//! larger: that, not decoding, is most of the time.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -89,7 +91,7 @@ impl Frames {
             })
             .collect();
         let mut failed = None;
-        video::each_picture(&mine, |info, rgb| {
+        video::each_picture(&mine, limit, |info, rgb| {
             let image = rgb.and_then(|rgb| scale(rgb, limit));
             match image {
                 Ok(image) => self.keep(
@@ -159,18 +161,26 @@ impl Frames {
             });
         }
         let stream = self.stream.as_mut().expect("set above");
-        let mut last = None;
-        for record in records[stream.next..=at].iter().filter(|r| mine(r)) {
-            match stream.decoder.decode(&record.data) {
-                Ok(rgb) => last = Some(rgb),
-                Err(e) => {
-                    self.stream = None;
-                    return Err(e);
-                }
+        // Those before it only for what follows: not made RGB.
+        let mut decoded = Ok(());
+        for record in records[stream.next..at].iter().filter(|r| mine(r)) {
+            decoded = stream.decoder.skip(&record.data);
+            if decoded.is_err() {
+                break;
             }
         }
-        stream.next = at + 1;
-        last.context("nothing decoded")
+        let rgb =
+            decoded.and_then(|()| stream.decoder.decode_within(&records[at].data, want.limit));
+        match rgb {
+            Ok(rgb) => {
+                stream.next = at + 1;
+                Ok(rgb)
+            }
+            Err(e) => {
+                self.stream = None;
+                Err(e)
+            }
+        }
     }
 
     fn keep(&mut self, picture: Picture, image: egui::ColorImage) {

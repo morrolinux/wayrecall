@@ -10,8 +10,10 @@ use wayrecall_video::{Decoder, Rgb};
 pub use wayrecall_video::MEDIA;
 
 /// Decodes the video records of a pack, in their order, handing over each
-/// picture as it comes: one screen at a time is held, not all of them.
-pub fn each_picture(records: &[Record], mut picture: impl FnMut(&Info, Result<Rgb>)) {
+/// picture as it comes: one screen at a time is held, not all of them. With
+/// a `limit`, pictures are made smaller by a whole factor so that no side is
+/// longer (`u32::MAX`: as they are).
+pub fn each_picture(records: &[Record], limit: u32, mut picture: impl FnMut(&Info, Result<Rgb>)) {
     // A decoder per screen, once it has seen a key picture.
     let mut decoders: HashMap<&str, Option<Decoder>> = HashMap::new();
     for record in records.iter().filter(|r| r.info.media == MEDIA) {
@@ -30,7 +32,7 @@ pub fn each_picture(records: &[Record], mut picture: impl FnMut(&Info, Result<Rg
             }
         }
         let decoded = match slot {
-            Some(decoder) => decoder.decode(&record.data),
+            Some(decoder) => decoder.decode_within(&record.data, limit),
             None => Err(anyhow!("no key picture before it in its pack")),
         };
         if decoded.is_err() {
@@ -80,7 +82,7 @@ mod tests {
             records.push(record(t, "B", p.key, p.data));
         }
         let mut got = Vec::new();
-        each_picture(&records, |info, rgb| {
+        each_picture(&records, u32::MAX, |info, rgb| {
             let rgb = rgb.unwrap();
             got.push((info.source.clone(), rgb.data[0]));
         });
@@ -97,7 +99,9 @@ mod tests {
 
         // Without its key picture, a screen's pictures are refused.
         let mut errors = 0;
-        each_picture(&records[2..], |_, rgb| errors += usize::from(rgb.is_err()));
+        each_picture(&records[2..], u32::MAX, |_, rgb| {
+            errors += usize::from(rgb.is_err())
+        });
         assert_eq!(errors, 4);
     }
 }

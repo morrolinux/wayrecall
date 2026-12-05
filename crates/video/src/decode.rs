@@ -43,6 +43,22 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, packet: &[u8]) -> Result<Rgb> {
+        self.decode_within(packet, u32::MAX)
+    }
+
+    /// Made smaller by a whole factor, if needed, so that no side is longer
+    /// than `limit`: cheaper than the whole picture, made smaller afterwards.
+    pub fn decode_within(&mut self, packet: &[u8], limit: u32) -> Result<Rgb> {
+        self.send(packet, Some(limit.max(1)))
+            .map(|rgb| rgb.expect("asked for"))
+    }
+
+    /// Decodes it for the pictures after it, without making it RGB.
+    pub fn skip(&mut self, packet: &[u8]) -> Result<()> {
+        self.send(packet, None).map(|_| ())
+    }
+
+    fn send(&mut self, packet: &[u8], limit: Option<u32>) -> Result<Option<Rgb>> {
         ensure!(!packet.is_empty(), "empty packet");
         // SAFETY: data is allocated by dav1d and filled before it is sent;
         // what dav1d does not take is released.
@@ -62,7 +78,7 @@ impl Decoder {
                 bail!("dav1d: the packet made no picture");
             }
             ensure!(got == 0, "dav1d: broken packet ({got})");
-            let rgb = convert(&picture);
+            let rgb = limit.map(|limit| convert(&picture, limit)).transpose();
             sys::dav1d_picture_unref(&mut picture);
             rgb
         }
@@ -70,7 +86,7 @@ impl Decoder {
 }
 
 /// SAFETY: `p` must be a picture handed out by dav1d.
-unsafe fn convert(p: &sys::Dav1dPicture) -> Result<Rgb> {
+unsafe fn convert(p: &sys::Dav1dPicture, limit: u32) -> Result<Rgb> {
     let (w, h) = (p.p.w as usize, p.p.h as usize);
     ensure!(
         p.p.layout == sys::Dav1dPixelLayout_DAV1D_PIXEL_LAYOUT_I420 && p.p.bpc == 8,
@@ -84,8 +100,10 @@ unsafe fn convert(p: &sys::Dav1dPicture) -> Result<Rgb> {
     let y = std::slice::from_raw_parts(p.data[0] as *const u8, ys * h);
     let u = std::slice::from_raw_parts(p.data[1] as *const u8, uvs * (h / 2));
     let v = std::slice::from_raw_parts(p.data[2] as *const u8, uvs * (h / 2));
+    let factor = w.max(h).div_ceil(limit as usize);
+    let (data, w, h) = color::to_rgb_reduced(y, ys, u, v, uvs, w, h, factor);
     Ok(Rgb {
-        data: color::to_rgb(y, ys, u, v, uvs, w, h),
+        data,
         width: w as u32,
         height: h as u32,
     })
