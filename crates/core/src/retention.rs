@@ -100,6 +100,11 @@ impl Expired {
             .is_some_and(|day| entry.day < *day)
     }
 
+    /// Packs of this level from before the day were deleted.
+    pub fn before(&self, level: Level) -> Option<&str> {
+        self.before.get(&level).map(String::as_str)
+    }
+
     /// Never moves back. Whether anything changed.
     pub(crate) fn advance(&mut self, level: Level, day: &str) -> bool {
         let moved = self.before.get(&level).is_none_or(|old| **old < *day);

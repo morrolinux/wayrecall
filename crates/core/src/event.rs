@@ -25,6 +25,8 @@ pub enum Event {
 #[serde(rename_all = "kebab-case")]
 pub enum Reason {
     Locked,
+    /// What waits to be sent to the bucket reached its limit.
+    Buffer,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

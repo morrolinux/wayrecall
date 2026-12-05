@@ -23,6 +23,7 @@ tokio = { version = "1", features = ["rt"] }
 wayrecall-audio = { path = "../audio" }
 wayrecall-core = { path = "../core" }
 wayrecall-index = { path = "../index" }
+wayrecall-storage = { path = "../storage" }
 wayrecall-view = { path = "../view" }
 wayrecall-video = { path = "../video" }
 zeroize = "1"

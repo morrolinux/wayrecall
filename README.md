@@ -73,7 +73,17 @@ wayrecall service start | stop | status | remove
 
 How it records is in the archive's settings, read at every start: `wayrecall settings` shows them, and changes them with `--interval SECONDS`, `--ocr on|off`, `--quality 1-100`, `--audio mic,system|none`, `--transcription on|off`, `--slot` and `--screens`. Options given to `service install` change them as well; options given to `run` hold for that run only. wayrecall-app changes them too, from its gear, also while locked: the file is not encrypted.
 
-Stopping the sharing from the desktop's panel, or declining the dialog, stops the service until `service start` or the next login; a crash restarts it. If it ends on an error a desktop notification says so. It has no network access and its memory is kept out of swap. Installing also adds a desktop file, so that the portal knows wayrecall by name and its consent holds from any terminal.
+Stopping the sharing from the desktop's panel, or declining the dialog, stops the service until `service start` or the next login; a crash restarts it. If it ends on an error a desktop notification says so. It has no network access, unless the archive goes to a bucket, and its memory is kept out of swap. Installing also adds a desktop file, so that the portal knows wayrecall by name and its consent holds from any terminal.
+
+To keep the archive in an S3 bucket instead (Garage at home, or any S3 service), encrypted before it leaves:
+
+```
+wayrecall storage set --endpoint https://s3.example.org --bucket wayrecall-pc --region REGION [--delay SECONDS]
+wayrecall storage check     # what the keys allow, and what that means
+wayrecall storage status | verify
+```
+
+`set` asks for two keys: one that writes, stored readable by this user only so that recording needs no unlocking, and one that reads, stored encrypted to the account. Use a bucket for each PC and keys that do only that. The recorder sends each pack when its time slot closes (or `--delay` seconds later), keys of months and manifests first, and deletes it here once the bucket confirmed it; what is already here is sent too. Reading takes from the bucket what is no longer here, and checks it as anything else. Without network, packs wait here; at 20 GiB (`--buffer`) recording pauses with a notification until they are sent. The retention deletes in the bucket too, if the key to write may delete. The bucket is then the only copy: back it up elsewhere, with keys this PC does not have. Run `service install` again after `storage set`: the service needs the network from then on. The app does the same from its gear, Storage, also while locked, and installs the service again by itself. Both keys stay on this PC, in `storage.json`: the bucket cannot keep the keys that open it. The key to read is encrypted so that only the passphrase opens it.
 
 Reading commands ask for the passphrase (`--recovery` for the recovery key). What is being recorded can be read once its time slot (5 minutes; `wayrecall settings --slot 1|2|5|10`) is over or recording stops. Nothing can be kept longer than text.
 
@@ -95,6 +105,9 @@ dev/run cargo build --release
 dev/run cargo test --workspace
 dev/run dev/test-sway.sh     # headless end-to-end test, needs the release build
 PODMAN_ARGS="--tmpfs /small:size=3m" dev/run dev/test-archive.sh   # the archive, full disk included
+PODMAN_ARGS="$(dev/s3-env)" dev/run cargo test --release -p wayrecall-storage   # the S3 client against a real bucket
+PODMAN_ARGS="$(dev/s3-env)" dev/run dev/test-s3.sh                              # the archive in a real bucket
+PODMAN_ARGS="$(dev/s3-env)" dev/run dev/test-app-storage.sh                      # the app's Storage tab, same bucket
 
 dev/run cargo build --release --workspace --bins --examples
 dev/run dev/test-app.sh      # the app, driven with keyboard and mouse on made-up days

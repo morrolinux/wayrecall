@@ -27,6 +27,7 @@ enum Tab {
     Screens,
     Audio,
     Keep,
+    Storage,
 }
 
 /// How the service is, as systemd says.
@@ -37,6 +38,8 @@ struct Service {
     enabled: bool,
     active: bool,
     failed: bool,
+    /// Whether it may reach the network, as a bucket needs.
+    network: bool,
     /// Whether what is said can be written down.
     model: Option<bool>,
     /// The screens connected now.
@@ -107,6 +110,7 @@ pub struct Panel {
     /// What the archive takes now.
     measuring: Option<Pending<u64>>,
     used: Option<u64>,
+    storage: crate::storage::Storage,
 }
 
 impl Panel {
@@ -126,6 +130,8 @@ impl Panel {
             problems.push(format!("keeping: {e:#}"));
             Retention::default()
         });
+        let (storage, trouble) = crate::storage::Storage::new(ctx, store.clone());
+        problems.extend(trouble);
         let problem = (!problems.is_empty()).then(|| problems.join("; "));
         let recorder = recorder();
         let folder = archive.clone();
@@ -148,6 +154,7 @@ impl Panel {
             prefs,
             measuring,
             used: None,
+            storage,
         };
         panel.look(ctx);
         panel
@@ -196,6 +203,7 @@ impl Panel {
                     (Tab::Screens, "Screens"),
                     (Tab::Audio, "Audio"),
                     (Tab::Keep, "Keep"),
+                    (Tab::Storage, "Storage"),
                 ] {
                     ui.selectable_value(&mut self.tab, tab, name);
                 }
@@ -209,6 +217,7 @@ impl Panel {
                     Tab::Screens => self.screens_tab(ui),
                     Tab::Audio => self.audio_tab(ui),
                     Tab::Keep => self.keep_tab(ui),
+                    Tab::Storage => self.storage.show(ui, self.used, self.service.installed),
                 }
             });
             ui.separator();
@@ -219,7 +228,9 @@ impl Panel {
                 ui.weak(said);
             }
             ui.horizontal(|ui| {
-                let changed = self.settings != self.saved || self.retention != self.kept;
+                let changed = self.settings != self.saved
+                    || self.retention != self.kept
+                    || self.storage.changed();
                 let note = if changed && self.service.active {
                     "Saving starts the recorder again with them."
                 } else if changed {
@@ -242,7 +253,21 @@ impl Panel {
                 });
             });
         });
-        if modal.should_close() && self.doing.is_none() {
+        // Just connected to a bucket: installing the service again gives it
+        // the network, and restarts it with the bucket.
+        if std::mem::take(&mut self.storage.connected) && self.service.installed {
+            if let Some(recorder) = self.recorder.clone() {
+                let archive = self.archive.clone();
+                let args = vec!["service".to_owned(), "install".to_owned()];
+                let pending = later(ctx, move || wayrecall(&recorder, &archive, &args));
+                self.said = None;
+                self.doing = Some((
+                    "Installing the recording service again, with network".into(),
+                    pending,
+                ));
+            }
+        }
+        if modal.should_close() && self.doing.is_none() && !self.storage.busy() {
             open = false;
         }
         open
@@ -258,7 +283,8 @@ impl Panel {
                 self.store
                     .set_retention(&self.retention)
                     .map_err(|e| format!("keeping: {e:#}"))
-            });
+            })
+            .and_then(|()| self.storage.save());
         if let Err(e) = written {
             self.problem = Some(e);
             return false;
@@ -318,6 +344,14 @@ impl Panel {
                 };
                 ui.end_row();
             });
+        if s.installed && !s.network && self.storage.has_bucket() {
+            ui.add_space(10.0);
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "The archive goes to a bucket, but the service was installed without \
+                 network: nothing is sent until it is installed again.",
+            );
+        }
         ui.add_space(14.0);
         let busy = self.doing.is_some();
         let mut asked = None;
@@ -691,6 +725,11 @@ fn look(recorder: Option<&Path>) -> Service {
     };
     let enabled = ask("is-enabled");
     let active = ask("is-active");
+    let families = Command::new("systemctl")
+        .args(["--user", "show", "-P", "RestrictAddressFamilies", UNIT])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
     let quiet = |args: &[&str]| {
         recorder.and_then(|r| {
             Command::new(r)
@@ -709,6 +748,7 @@ fn look(recorder: Option<&Path>) -> Service {
         enabled: enabled == "enabled",
         active: active == "active" || active == "activating",
         failed: active == "failed",
+        network: families.contains("AF_INET"),
         model,
         screens,
     }

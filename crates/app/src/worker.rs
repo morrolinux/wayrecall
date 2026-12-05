@@ -352,16 +352,16 @@ fn open(
     painters: usize,
 ) -> Result<(Reader, Vec<Reader>, Search, u64)> {
     let account: Account = store.sealed_account()?.unlock(passphrase)?;
-    let reader = Reader::unlock(store, &account)?;
+    let reader = wayrecall_storage::reader(store, &account)?;
     let readers = (0..painters)
-        .map(|_| Reader::unlock(store, &account))
+        .map(|_| wayrecall_storage::reader(store, &account))
         .collect::<Result<_>>()?;
     let index = Index::open(&store.index_path(), &*account.index_key()?)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let since = store.retention()?.start(Level::Text, u64::try_from(now)?);
     let search = Search {
         index,
-        reader: Reader::unlock(store, &account)?,
+        reader: wayrecall_storage::reader(store, &account)?,
     };
     Ok((reader, readers, search, since))
 }

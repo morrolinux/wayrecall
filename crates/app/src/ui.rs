@@ -616,9 +616,13 @@ impl App {
                         .hint_text("Passphrase")
                         .desired_width(380.0),
                 );
-                // Nothing else here takes the keyboard.
-                let entered = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                field.request_focus();
+                // Nothing else here takes the keyboard, unless the settings
+                // are open over it: what is typed there is not a passphrase.
+                let free = self.settings.is_none();
+                let entered = free && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if free {
+                    field.request_focus();
+                }
                 ui.add_space(8.0);
                 if (ui.button("Unlock").clicked() || entered) && !self.typed.is_empty() {
                     let ctx = ui.ctx().clone();

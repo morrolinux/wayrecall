@@ -12,6 +12,7 @@ mod prefs;
 mod save;
 mod scene;
 mod settings;
+mod storage;
 mod times;
 mod ui;
 mod worker;

@@ -69,6 +69,10 @@ pub fn secret(prompt: &str) -> Result<Zeroizing<String>> {
     if std::io::stdin().is_terminal() {
         Terminal::open()?.ask_secret(prompt)
     } else {
-        read_line(std::io::stdin())
+        // Through stdin's own buffer: a new one would take later lines too.
+        let mut line = Zeroizing::new(String::new());
+        let read = std::io::stdin().lock().read_line(&mut line)?;
+        ensure!(read > 0, "nothing was typed");
+        Ok(line)
     }
 }

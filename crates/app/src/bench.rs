@@ -213,7 +213,8 @@ fn bench() -> Result<()> {
     let started = Instant::now();
     let store = Store::open(&dir)?;
     let account = store.sealed_account()?.unlock(&passphrase)?;
-    let reader = Reader::unlock(&store, &account)?;
+    // From the bucket, for what is no longer here.
+    let reader = wayrecall_storage::reader(&store, &account)?;
     println!("unlocked in {}", ms(started.elapsed()));
 
     let started = Instant::now();

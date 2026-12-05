@@ -130,7 +130,7 @@ In chiaro, perché retention e trasferimento non devono richiedere chiavi, e fir
 
 Ogni PC ha una catena. Il manifest resta anche dopo la cancellazione del pacchetto: l'app distingue "scaduto secondo la regola" da "mancante". Un lettore sbloccato potrà pubblicare un **checkpoint** firmato con l'ultimo stato visto di ogni PC, per dare un riferimento ai lettori nuovi e non verificare sempre tutta la catena.
 
-In locale è un file che cresce. Su S3 sono oggetti numerati, uno per invio, accorpati periodicamente.
+In locale è un file che cresce. Su S3 sono oggetti `manifests/<PC>/<prima>-<ultima>.jsonl` (numeri di sequenza a 20 cifre), uno per invio, accorpati in uno ogni 288 invii (circa un giorno). Il lettore sceglie gli oggetti che coprono la catena senza buchi; sovrapposizioni ammesse, un buco nel mezzo è un errore.
 
 ### 5.4 Cartella locale
 ```
@@ -187,7 +187,10 @@ account/        segreto cifrato, certificati, revoche
 epochs/<PC>/    chiavi mensili cifrate, caricate prima dei dati
 manifests/<PC>/ oggetti numerati
 packs/<PC>/<livello>/<giorno>/<pacchetto>
+retention/<PC>  regola di retention firmata dal PC (8.3)
 ```
+
+Ordine di invio: account e certificato, regola, chiavi mensili, pacchetti, poi il pezzo di manifest che li elenca. Un pacchetto si elimina dal PC subito dopo la conferma; lo stato dell'invio sta in `upload.json`, e se si perde si rimanda qualcosa due volte, senza perdere nulla. Prima di inviare un pacchetto se ne controlla l'hash contro il manifest: uno danneggiato resta sul PC.
 
 ### 8.2 Permessi S3
 Ideale: chi registra può **solo aggiungere**, senza leggere, cancellare né sovrascrivere; credenziali di lettura separate, solo per chi consulta. Quanto è possibile dipende dal prodotto, e la scelta è dell'utente.
@@ -221,13 +224,14 @@ Con S3 la cartella locale è solo un buffer (8.5), quindi il bucket è l'**unica
 ### 8.5 Buffer locale
 Con S3, un pacchetto viene eliminato dal PC appena il caricamento è confermato.
 
-- Si invia il checksum e lo storage lo verifica; se il prodotto non lo fa, si usa la risposta disponibile, e il comando di controllo lo segnala. Da provare su Garage.
+- Si invia il checksum e lo storage lo verifica; se il prodotto non lo fa, si usa la risposta disponibile, e il comando di controllo lo segnala. Provato su Garage 2.6: con un `x-amz-checksum-sha256` sbagliato risponde 400 e non salva nulla. Il corpo è anche firmato (SigV4 con hash del contenuto).
 - **Limite accettato**: la conferma non prova che lo storage conservi davvero i dati.
 - Restano sempre sul PC, perché piccoli e critici: chiavi mensili cifrate e manifest.
 - Senza rete il buffer cresce fino a un limite configurabile (20 GiB). Raggiunto il limite la registrazione va in pausa e lo segnala, senza buttare dati non inviati. La retention vale comunque.
 - La lettura, anche della cronologia di questo PC, richiede quindi S3 e le sue credenziali di lettura. Le immagini scaricate stanno solo in RAM; offline resta cercabile il testo già indicizzato.
 - Passando da uso locale a S3, l'archivio esistente viene caricato e poi eliminato allo stesso modo.
-- Le credenziali di scrittura stanno in un file 0600, perché il caricamento non chiede sblocco. Quelle di lettura sono cifrate verso l'account.
+- Le credenziali di scrittura stanno in un file 0600 (`storage.json`), perché il caricamento non chiede sblocco. Quelle di lettura sono cifrate verso l'account, legate a endpoint e bucket: spostate altrove non si aprono.
+- Il servizio ottiene la rete (AF_INET, AF_INET6) solo se c'è un bucket. Non si può limitarla all'indirizzo dello storage: systemd ignora `IPAddressAllow` e `IPAddressDeny` nei servizi utente (provato con systemd 262).
 
 ### 8.6 Volumi
 Misure sul portatile GNOME (un solo schermo 1080p, uso normale, pochi minuti):
@@ -255,6 +259,7 @@ Versioni lette da crates.io e dal changelog di age il 1 dicembre 2026:
 | Voce | Parakeet TDT v3 int8 e Silero VAD v6.2 con `ort` | scelto con misure |
 | Audio | `opus` 0.4.0, `ogg` 0.9.2 | libopus compilata e incorporata |
 | Scaricare il modello | `ureq` 3.5 (rustls) | solo `speech download`; il servizio resta senza rete |
+| S3 | SigV4 scritto qui (`crates/storage`), su `ureq`, `hmac`, `sha2` | nessuna crate nuova; `rust-s3` 0.39 ne portava 41, con `aws-lc-sys` in C. Provato con gli esempi della documentazione AWS e su Garage. Niente multipart: un PUT fino a 5 GiB basta |
 | Portachiavi | `secret-service` 6.0.0 | |
 | TPM (non prioritario) | `tss-esapi` 7.7.0, o credenziali systemd | l'accesso diretto richiede di solito il gruppo `tss`, che su questo PC l'utente non ha: da provare la via systemd |
 

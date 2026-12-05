@@ -18,6 +18,7 @@ use crate::epoch::{Epoch, EpochReader};
 use crate::manifest::{self, Entry, Log};
 use crate::pack::{self, Item, Level, Part, Writer};
 use crate::record::{Info, Record};
+use crate::remote::{self, Bucket};
 use crate::retention::{Expired, Retention};
 use crate::settings::Settings;
 use crate::signed::Signed;
@@ -46,7 +47,7 @@ fn make_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", path.display()))
 }
 
-fn sync_dir(path: &Path) -> Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     Ok(File::open(path)?.sync_all()?)
 }
 
@@ -70,11 +71,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     written.with_context(|| format!("writing {}", path.display()))
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_private(path, &serde_json::to_vec_pretty(value)?)
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))
 }
@@ -189,19 +190,19 @@ impl Store {
         Ok(store)
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
         self.base.join(name)
     }
 
-    fn certificate_path(&self, device: &Id) -> PathBuf {
+    pub(crate) fn certificate_path(&self, device: &Id) -> PathBuf {
         self.path(&format!("account/certificates/{device}.json"))
     }
 
-    fn pack_path(&self, pack: &Id) -> PathBuf {
+    pub(crate) fn pack_path(&self, pack: &Id) -> PathBuf {
         self.path(&format!("packs/{pack}.pack"))
     }
 
-    fn log_path(&self, device: &Id) -> PathBuf {
+    pub(crate) fn log_path(&self, device: &Id) -> PathBuf {
         self.path(&format!("manifests/{device}.log"))
     }
 
@@ -263,6 +264,41 @@ impl Store {
         write_json(&self.path("retention.json"), retention)
     }
 
+    /// The bucket, if this archive is sent to one.
+    pub fn storage(&self) -> Result<Option<remote::Config>> {
+        let path = self.path("storage.json");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let config: remote::Config = read_json(&path)?;
+        config.check()?;
+        Ok(Some(config))
+    }
+
+    /// The recorder reads it when it starts.
+    pub fn set_storage(&self, config: &remote::Config) -> Result<()> {
+        config.check()?;
+        write_json(&self.path("storage.json"), config)
+    }
+
+    /// What has reached the bucket.
+    pub fn upload_state(&self) -> Result<remote::State> {
+        remote::State::load(self)
+    }
+
+    /// Bytes of packs kept here: all of them, or with a bucket those not
+    /// sent yet.
+    pub fn local_bytes(&self) -> Result<u64> {
+        let mut total = 0;
+        for dir in ["packs", "open"] {
+            for path in names(&self.path(dir), "pack")? {
+                // It may be sent or closed at any moment.
+                total += fs::metadata(&path).map_or(0, |m| m.len());
+            }
+        }
+        Ok(total)
+    }
+
     /// The defaults, where none was set.
     pub fn settings(&self) -> Result<Settings> {
         let path = self.path("settings.json");
@@ -321,10 +357,12 @@ impl Store {
     pub fn verify(&self) -> Result<Vec<Problem>> {
         let mut problems = Vec::new();
         let expired = self.expired()?;
+        let sent = self.upload_state()?.sent;
         for device in self.devices()? {
             for entry in self.entries(&device)? {
                 let path = self.pack_path(&entry.pack);
-                if expired.covers(&entry) && !path.exists() {
+                // In the bucket: `storage verify` looks there.
+                if (expired.covers(&entry) || entry.seq < sent) && !path.exists() {
                     continue;
                 }
                 let what = match pack::describe(&path) {
@@ -339,7 +377,7 @@ impl Store {
         Ok(problems)
     }
 
-    fn epochs(&self, device: &DevicePublic) -> Result<BTreeMap<Id, Signed>> {
+    pub(crate) fn epochs(&self, device: &DevicePublic) -> Result<BTreeMap<Id, Signed>> {
         let mut epochs = BTreeMap::new();
         for dir in ["device/epochs", "device/epochs-copy"] {
             for path in names(&self.path(dir), "json")? {
@@ -552,9 +590,11 @@ impl Recorder {
         let old = self.store.to_expire(&retention, now_ms)?;
         let mut expired = self.store.expired()?;
         let mut changed = false;
-        for entry in &old {
-            if let Some(day) = retention.cutoff(entry.level, now_ms) {
-                changed |= expired.advance(entry.level, &day);
+        // For every level, even with nothing here to delete: packs already
+        // sent to the bucket are deleted there by this.
+        for level in Level::ALL {
+            if let Some(day) = retention.cutoff(level, now_ms) {
+                changed |= expired.advance(level, &day);
             }
         }
         // First, so that a crash in between does not look like damage.
@@ -588,9 +628,59 @@ impl Recorder {
 /// Reads the archive.
 pub struct Reader {
     store: Store,
+    /// Where packs no longer kept here are.
+    remote: Option<Arc<dyn Bucket>>,
     devices: Vec<DeviceArchive>,
     /// Closed packs never change.
     indexes: Mutex<HashMap<Id, Arc<Vec<Item>>>>,
+    /// Text packs from the bucket, whole: small, and read a record at a
+    /// time, which would be a request each.
+    texts: Mutex<Texts>,
+}
+
+/// Text packs fetched, the least recently used dropped beyond a size.
+#[derive(Default)]
+struct Texts {
+    packs: HashMap<Id, (Arc<Vec<u8>>, u64)>,
+    bytes: u64,
+    clock: u64,
+}
+
+/// Room for text packs from the bucket.
+const TEXTS_BYTES: u64 = 256 << 20;
+/// Requests to the bucket at once, to find what a period holds.
+const FETCHING: usize = 16;
+
+impl Texts {
+    fn get(&mut self, pack: &Id) -> Option<Arc<Vec<u8>>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.packs.get_mut(pack).map(|(bytes, used)| {
+            *used = clock;
+            bytes.clone()
+        })
+    }
+
+    fn put(&mut self, pack: Id, bytes: Arc<Vec<u8>>) {
+        self.clock += 1;
+        self.bytes += bytes.len() as u64;
+        if let Some((old, _)) = self.packs.insert(pack, (bytes, self.clock)) {
+            self.bytes -= old.len() as u64;
+        }
+        while self.bytes > TEXTS_BYTES {
+            let Some(oldest) = self
+                .packs
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            if let Some((gone, _)) = self.packs.remove(&oldest) {
+                self.bytes -= gone.len() as u64;
+            }
+        }
+    }
 }
 
 struct DeviceArchive {
@@ -681,9 +771,57 @@ impl Reader {
         }
         Ok(Self {
             store: store.clone(),
+            remote: None,
             devices,
             indexes: Mutex::default(),
+            texts: Mutex::default(),
         })
+    }
+
+    /// Packs missing here are read from the bucket: they are verified the
+    /// same way.
+    pub fn set_remote(&mut self, bucket: Arc<dyn Bucket>) {
+        self.remote = Some(bucket);
+    }
+
+    /// From the bucket, when it is not here. Text packs whole, kept.
+    fn fetch(&self, entry: &Entry, range: Option<(u64, u64)>) -> Result<Vec<u8>> {
+        if entry.level == Level::Text {
+            let whole = self.text_pack(entry)?;
+            return Ok(match range {
+                // Checked against the entry's length by the callers.
+                Some((at, len)) => whole[at as usize..(at + len) as usize].to_vec(),
+                None => whole.to_vec(),
+            });
+        }
+        self.fetch_range(entry, range)
+    }
+
+    fn text_pack(&self, entry: &Entry) -> Result<Arc<Vec<u8>>> {
+        let known = self
+            .texts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&entry.pack);
+        if let Some(bytes) = known {
+            return Ok(bytes);
+        }
+        let bytes = Arc::new(self.fetch_range(entry, None)?);
+        self.texts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(entry.pack, bytes.clone());
+        Ok(bytes)
+    }
+
+    fn fetch_range(&self, entry: &Entry, range: Option<(u64, u64)>) -> Result<Vec<u8>> {
+        let bucket = self.remote.as_ref().context("missing")?;
+        let bytes = bucket
+            .get(&remote::pack_key(entry), range)?
+            .context("missing, also from the bucket")?;
+        let expected = range.map_or(entry.len, |(_, len)| len);
+        ensure!(bytes.len() as u64 == expected, "the bucket sent another size");
+        Ok(bytes)
     }
 
     /// Takes in what was recorded since.
@@ -709,6 +847,7 @@ impl Reader {
     pub fn find(&self, from: u64, to: u64) -> (Vec<Found>, Vec<Problem>) {
         let (mut found, mut problems) = (Vec::new(), Vec::new());
         let (first_day, last_day) = (time::day(from), time::day(to));
+        self.prefetch(&first_day, &last_day);
         for device in &self.devices {
             for entry in &device.entries {
                 if entry.day < first_day || entry.day > last_day {
@@ -731,6 +870,40 @@ impl Reader {
             (a.info.unix_ms, &a.info.source).cmp(&(b.info.unix_ms, &b.info.source))
         });
         (found, problems)
+    }
+
+    /// What the bucket has of these days, fetched at once rather than one
+    /// request after the other. Failures are found again, and reported, by
+    /// whoever reads.
+    fn prefetch(&self, first_day: &str, last_day: &str) {
+        if self.remote.is_none() {
+            return;
+        }
+        let missing: Vec<(&DeviceArchive, &Entry)> = self
+            .devices
+            .iter()
+            .flat_map(|d| d.entries.iter().map(move |e| (d, e)))
+            .filter(|(_, e)| *e.day >= *first_day && *e.day <= *last_day)
+            // Without an index only text, which is kept: not whole pictures.
+            .filter(|(_, e)| e.index.is_some() || e.level == Level::Text)
+            .filter(|(_, e)| !self.indexes().contains_key(&e.pack))
+            .filter(|(_, e)| !self.store.pack_path(&e.pack).exists())
+            .collect();
+        if missing.len() < 2 {
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..FETCHING.min(missing.len()) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((device, entry)) = missing.get(i) else {
+                        return;
+                    };
+                    let _ = self.locate(device, entry);
+                });
+            }
+        });
     }
 
     fn epoch<'d>(&self, device: &'d DeviceArchive, entry: &Entry) -> Result<&'d EpochReader> {
@@ -778,12 +951,24 @@ impl Reader {
     }
 
     fn whole(&self, entry: &Entry, epoch: &EpochReader) -> Result<Vec<Record>> {
-        let bytes = fs::read(self.store.pack_path(&entry.pack)).map_err(missing)?;
+        let bytes = match fs::read(self.store.pack_path(&entry.pack)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => self.fetch(entry, None)?,
+            read => read?,
+        };
         pack::read(&bytes, entry, epoch)
     }
 
     fn part(&self, entry: &Entry, part: &Part) -> Result<Vec<u8>> {
-        let mut file = File::open(self.store.pack_path(&entry.pack)).map_err(missing)?;
+        let mut file = match File::open(self.store.pack_path(&entry.pack)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                ensure!(
+                    part.at.checked_add(part.len).is_some_and(|end| end <= entry.len),
+                    "truncated pack"
+                );
+                return self.fetch(entry, Some((part.at, part.len)));
+            }
+            file => file?,
+        };
         let size = file.metadata()?.len();
         ensure!(
             part.at.checked_add(part.len).is_some_and(|end| end <= size),
@@ -856,13 +1041,5 @@ impl Reader {
             }
         }
         (good, problems)
-    }
-}
-
-fn missing(e: std::io::Error) -> anyhow::Error {
-    if e.kind() == ErrorKind::NotFound {
-        anyhow::anyhow!("missing")
-    } else {
-        e.into()
     }
 }

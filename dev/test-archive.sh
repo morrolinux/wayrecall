@@ -142,7 +142,8 @@ after=$(total)
 if [ -d /small ]; then
   cp -r "$arch" /small/w; need=$(df --output=avail -k /small | tail -1)
   head -c $(((need - 120) * 1024)) /dev/urandom >/small/fill
-  timeout 20 "$bin" --archive /small/w run --verbose --keep-all --interval 0.1 --count 60 >"$work/log" 2>&1; rc=$?
+  # JPEG: an unchanging screen in AV1 takes almost nothing, and never fills it.
+  timeout 20 "$bin" --archive /small/w run --verbose --keep-all --codec jpeg --interval 0.1 --count 60 >"$work/log" 2>&1; rc=$?
   grep -q 'No space' "$work/log"; check $? "full disk is reported (rc=$rc)"
   n=$(grep -c '^HEADLESS-1 [0-9]' "$work/log"); rm /small/fill
   timeout 20 "$bin" --archive /small/w run --verbose --keep-all --interval 0.1 --count 1 >"$work/log" 2>&1; check $? "works again with space"

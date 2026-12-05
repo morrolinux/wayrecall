@@ -64,36 +64,62 @@ pub struct Tip {
     pub hash: Hash,
 }
 
+/// Checks a chain one entry at a time: signatures, order, no gaps, no pack
+/// listed twice.
+pub(crate) struct Check<'a> {
+    device: &'a DevicePublic,
+    packs: HashSet<Id>,
+    prev: Option<Hash>,
+    next: u64,
+}
+
+impl<'a> Check<'a> {
+    pub(crate) fn new(device: &'a DevicePublic) -> Self {
+        Self {
+            device,
+            packs: HashSet::new(),
+            prev: None,
+            next: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, signed: &Signed) -> Result<(Entry, Hash)> {
+        let i = self.next;
+        let entry: Entry = signed
+            .open(&self.device.sign)
+            .with_context(|| format!("manifest entry {i}"))?;
+        check_version(entry.v)?;
+        ensure!(
+            entry.account == self.device.account && entry.device == self.device.id,
+            "manifest entry {i} is of another device"
+        );
+        ensure!(
+            entry.seq == i && entry.prev == self.prev,
+            "the manifest is not continuous at entry {i}"
+        );
+        ensure!(self.packs.insert(entry.pack), "a pack is listed twice");
+        let hash = signed.hash::<Entry>();
+        self.prev = Some(hash);
+        self.next += 1;
+        Ok((entry, hash))
+    }
+}
+
 /// Verifies a whole chain: signatures, order, no gaps, no pack listed twice.
 ///
 /// A missing tail looks like a shorter chain, so `known` is the newest point
 /// already seen: the chain must contain it.
 pub fn verify(chain: &[Signed], device: &DevicePublic, known: Option<Tip>) -> Result<Vec<Entry>> {
     let mut entries = Vec::with_capacity(chain.len());
-    let mut packs = HashSet::new();
-    let mut prev = None;
+    let mut check = Check::new(device);
     let mut seen_known = known.is_none();
-    for (i, signed) in chain.iter().enumerate() {
-        let entry: Entry = signed
-            .open(&device.sign)
-            .with_context(|| format!("manifest entry {i}"))?;
-        check_version(entry.v)?;
-        ensure!(
-            entry.account == device.account && entry.device == device.id,
-            "manifest entry {i} is of another device"
-        );
-        ensure!(
-            entry.seq == i as u64 && entry.prev == prev,
-            "the manifest is not continuous at entry {i}"
-        );
-        ensure!(packs.insert(entry.pack), "a pack is listed twice");
-        let hash = signed.hash::<Entry>();
+    for signed in chain {
+        let (entry, hash) = check.push(signed)?;
         seen_known |= known
             == Some(Tip {
                 seq: entry.seq,
                 hash,
             });
-        prev = Some(hash);
         entries.push(entry);
     }
     ensure!(
@@ -101,6 +127,87 @@ pub fn verify(chain: &[Signed], device: &DevicePublic, known: Option<Tip>) -> Re
         "the manifest is older than, or differs from, one seen before"
     );
     Ok(entries)
+}
+
+/// Lines of a manifest, as stored locally and in the bucket.
+pub fn to_lines(chain: &[Signed]) -> Result<Vec<u8>> {
+    let mut text = Vec::new();
+    for signed in chain {
+        text.extend(serde_json::to_vec(signed)?);
+        text.push(b'\n');
+    }
+    Ok(text)
+}
+
+/// Complete lines only.
+pub fn from_lines(text: &[u8]) -> Result<Vec<Signed>> {
+    let (chain, end) = parse(text)?;
+    ensure!(end == text.len(), "a manifest line is incomplete");
+    Ok(chain)
+}
+
+/// Another process's log, read as it grows.
+pub struct Follow {
+    path: std::path::PathBuf,
+    device: DevicePublic,
+    end: u64,
+    packs: HashSet<Id>,
+    prev: Option<Hash>,
+    pub chain: Vec<Signed>,
+    pub entries: Vec<Entry>,
+}
+
+impl Follow {
+    pub fn new(path: &Path, device: &DevicePublic) -> Self {
+        Self {
+            path: path.to_owned(),
+            device: device.clone(),
+            end: 0,
+            packs: HashSet::new(),
+            prev: None,
+            chain: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Reads and checks what was added since the last time.
+    pub fn update(&mut self) -> Result<()> {
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let size = file.metadata()?.len();
+        ensure!(size >= self.end, "the manifest got shorter");
+        file.seek(SeekFrom::Start(self.end))?;
+        let mut text = Vec::new();
+        file.take(size - self.end).read_to_end(&mut text)?;
+        let (chain, end) = parse(&text)?;
+        let mut check = Check {
+            device: &self.device,
+            packs: std::mem::take(&mut self.packs),
+            prev: self.prev,
+            next: self.entries.len() as u64,
+        };
+        let mut added = Vec::with_capacity(chain.len());
+        let checked = chain.iter().try_for_each(|signed| {
+            added.push(check.push(signed)?.0);
+            Ok::<_, anyhow::Error>(())
+        });
+        // Even on error: what was checked stays checked.
+        let n = added.len();
+        self.packs = check.packs;
+        self.prev = check.prev;
+        self.chain.extend(chain.into_iter().take(n));
+        self.entries.extend(added);
+        if checked.is_ok() {
+            self.end += end as u64;
+        } else {
+            // Only what was checked counts: next time from there.
+            self.end += to_lines(&self.chain[self.chain.len() - n..])?.len() as u64;
+        }
+        checked
+    }
 }
 
 /// The chain in a log file and the length of its complete lines.

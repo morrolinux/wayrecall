@@ -54,7 +54,7 @@ pub struct Unlock {
 }
 
 impl Unlock {
-    fn account(&self, store: &Store) -> Result<Account> {
+    pub fn account(&self, store: &Store) -> Result<Account> {
         let sealed = store.sealed_account()?;
         if self.recovery {
             sealed.recover(&prompt::secret("Recovery key: ")?)
@@ -450,7 +450,7 @@ pub fn verify(location: &Location, unlock: &Unlock, deep: bool) -> Result<()> {
     let store = location.open()?;
     let problems = if deep {
         let account = unlock.account(&store)?;
-        let reader = Reader::unlock(&store, &account)?;
+        let reader = wayrecall_storage::reader(&store, &account)?;
         let (good, problems) = reader.verify();
         println!("{good} records decrypted and checked");
         problems
@@ -467,7 +467,7 @@ pub fn list(location: &Location, unlock: &Unlock, period: &Period) -> Result<()>
     let (from, to) = period.bounds()?;
     let store = location.open()?;
     let account = unlock.account(&store)?;
-    let reader = Reader::unlock(&store, &account)?;
+    let reader = wayrecall_storage::reader(&store, &account)?;
     let (mut found, problems) = reader.find(from, to);
     found.retain(|f| period.level.is_none_or(|l| f.entry.level == l));
     for f in &found {
@@ -535,7 +535,7 @@ pub fn search(location: &Location, unlock: &Unlock, search: &Search) -> Result<(
     };
     let store = location.open()?;
     let account = unlock.account(&store)?;
-    let reader = Reader::unlock(&store, &account)?;
+    let reader = wayrecall_storage::reader(&store, &account)?;
     let key = account.index_key()?;
     let mut index = Index::open(&store.index_path(), &key)?;
     let since = store.retention()?.start(Level::Text, crate::now_ms()?);
@@ -634,7 +634,7 @@ pub fn export(location: &Location, unlock: &Unlock, period: &Period, out: &Path)
     let (from, to) = period.bounds()?;
     let store = location.open()?;
     let account = unlock.account(&store)?;
-    let reader = Reader::unlock(&store, &account)?;
+    let reader = wayrecall_storage::reader(&store, &account)?;
     let (mut found, mut problems) = reader.find(from, to);
     found.retain(|f| period.level.is_none_or(|l| f.entry.level == l));
     fs::DirBuilder::new()

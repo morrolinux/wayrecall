@@ -5318,6 +5318,7 @@ dependencies = [
  "wayrecall-index",
  "wayrecall-ocr",
  "wayrecall-speech",
+ "wayrecall-storage",
  "wayrecall-video",
  "wayrecall-view",
  "zeroize",
@@ -5345,6 +5346,7 @@ dependencies = [
  "wayrecall-audio",
  "wayrecall-core",
  "wayrecall-index",
+ "wayrecall-storage",
  "wayrecall-video",
  "wayrecall-view",
  "zeroize",
@@ -5415,6 +5417,18 @@ dependencies = [
  "sha2 0.11.3",
  "wayrecall-audio",
  "wayrecall-onnx",
+]
+
+[[package]]
+name = "wayrecall-storage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hmac 0.13.0",
+ "sha2 0.11.3",
+ "ureq",
+ "wayrecall-core",
+ "zeroize",
 ]
 
 [[package]]

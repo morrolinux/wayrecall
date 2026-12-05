@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Prints podman options that pass a bucket's keys from OpenBao
+# ($WAYRECALL_S3_SECRETS/NAME, "test" by default) as WAYRECALL_S3_* variables,
+# for dev/run:
+#   PODMAN_ARGS="$(dev/s3-env [NAME])" dev/run ...
+# The values go through the environment of podman, not its command line.
+set -euo pipefail
+name=${1:-test}
+json=$(bao kv get -mount=secret -format=json "${WAYRECALL_S3_SECRETS:?where the keys are}/$name")
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])["data"]["data"]
+for k, v in sorted(d.items()):
+    print("WAYRECALL_S3_" + k.upper() + "=" + v)
+' "$json" > "${XDG_RUNTIME_DIR:-/tmp}/wayrecall-s3-$name.env"
+chmod 600 "${XDG_RUNTIME_DIR:-/tmp}/wayrecall-s3-$name.env"
+echo "--env-file ${XDG_RUNTIME_DIR:-/tmp}/wayrecall-s3-$name.env"

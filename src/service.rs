@@ -71,7 +71,14 @@ fn quote(path: &Path) -> Result<String> {
 }
 
 /// How it records is in the settings, read at each start.
-fn unit(exe: &Path, archive: &Path) -> Result<String> {
+fn unit(exe: &Path, archive: &Path, bucket: bool) -> Result<String> {
+    let network = if bucket {
+        // systemd does not filter addresses for user services: any host
+        // can be reached.
+        "# Only to send the archive to its bucket.\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"
+    } else {
+        "# No network.\nRestrictAddressFamilies=AF_UNIX"
+    };
     Ok(format!(
         "[Unit]\n\
          Description=Wayrecall screen recorder\n\
@@ -95,8 +102,7 @@ fn unit(exe: &Path, archive: &Path) -> Result<String> {
          # Screenshots in memory must not reach the swap.\n\
          MemorySwapMax=0\n\
          NoNewPrivileges=yes\n\
-         # No network.\n\
-         RestrictAddressFamilies=AF_UNIX\n\
+         {network}\n\
          \n\
          [Install]\n\
          WantedBy=graphical-session.target\n",
@@ -166,7 +172,8 @@ fn install(location: &Location) -> Result<()> {
             exe.display()
         );
     }
-    write(&unit_path()?, &unit(&exe, &location.path()?)?)?;
+    let bucket = location.open()?.storage()?.is_some();
+    write(&unit_path()?, &unit(&exe, &location.path()?, bucket)?)?;
     write(
         &desktop_path()?,
         &format!(
@@ -199,6 +206,11 @@ pub fn notify_audio(sources: &[Source]) {
         "Audio is being recorded: {}. \u{201c}wayrecall audio off\u{201d} stops it.",
         names.join(" and ")
     ));
+}
+
+/// Something the user must know while recording goes on, or not.
+pub fn notify_text(body: &str) {
+    notify(body);
 }
 
 /// Only for the service. Failing to is not an error.
@@ -245,9 +257,12 @@ mod tests {
 
     #[test]
     fn unit_paths_are_quoted() {
-        let text = unit(Path::new("/a b/50%/$x/\"q\"/w"), Path::new("/data")).unwrap();
+        let text = unit(Path::new("/a b/50%/$x/\"q\"/w"), Path::new("/data"), false).unwrap();
         assert!(text.contains("ExecStart=\"/a b/50%%/$$x/\\\"q\\\"/w\" --archive \"/data\" run\n"));
         assert!(text.contains("RestartPreventExitStatus=3\n"));
-        assert!(unit(Path::new("/a\nExecStart=/evil"), Path::new("/d")).is_err());
+        assert!(text.contains("RestrictAddressFamilies=AF_UNIX\n"));
+        assert!(unit(Path::new("/a\nExecStart=/evil"), Path::new("/d"), false).is_err());
+        let text = unit(Path::new("/w"), Path::new("/d"), true).unwrap();
+        assert!(text.contains("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"));
     }
 }

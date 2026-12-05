@@ -9,6 +9,8 @@ mod prompt;
 mod reading;
 mod service;
 mod speech_model;
+mod storage;
+mod upload;
 mod video;
 
 use std::fs;
@@ -144,6 +146,11 @@ enum Command {
         #[command(flatten)]
         change: archive::SettingsChange,
     },
+    /// Send the archive to an S3 bucket, encrypted before it leaves.
+    Storage {
+        #[command(subcommand)]
+        action: storage::Action,
+    },
     /// Replace the passphrase.
     ChangePassphrase {
         #[command(flatten)]
@@ -264,6 +271,7 @@ fn command() -> Result<()> {
         Command::Settings { change } => archive::settings(location, &change),
         Command::Audio { state } => audio::switch(state == archive::OnOff::On),
         Command::Speech { action } => speech_model::run(&action),
+        Command::Storage { action } => storage::run(&action, location),
         Command::ChangePassphrase { unlock } => archive::change_passphrase(location, &unlock),
     }
 }
@@ -286,6 +294,8 @@ struct ArchiveSink {
     reading: Option<Reading>,
     /// Absent without --audio.
     audio: Option<Audio>,
+    /// Absent without a bucket.
+    upload: Option<upload::Upload>,
     listening: Option<Listening>,
     next_expiry: Instant,
     /// What the last event said, and when the screens were looked at.
@@ -304,6 +314,8 @@ const THIN_QUALITY: u8 = 60;
 const FIRST_EXPIRY: Duration = Duration::from_secs(5 * 60);
 /// How long what was said last may hold up stopping.
 const LISTENING_TIME: Duration = Duration::from_secs(6);
+/// How long sending the last packs may hold up stopping.
+const UPLOAD_TIME: Duration = Duration::from_secs(5);
 /// How long the text of the last pictures may hold up stopping.
 const READING_TIME: Duration = Duration::from_secs(8);
 const SCREENS_EVERY: Duration = Duration::from_secs(60);
@@ -446,13 +458,14 @@ impl ArchiveSink {
             }
         }
         // The packs are closed in any case.
-        self.recorder
-            .finish()
-            .context("closing the archive")
-            .and(stored)
+        let closed = self.recorder.finish().context("closing the archive");
+        if let Some(upload) = self.upload.take() {
+            upload.finish(UPLOAD_TIME);
+        }
+        closed.and(stored)
     }
 
-    fn paused(&mut self) {
+    fn paused(&mut self, reason: Reason) {
         if let Some(full) = &mut self.full {
             full.reset();
         }
@@ -461,8 +474,13 @@ impl ArchiveSink {
             audio.pause(true);
         }
         if !std::mem::replace(&mut self.paused, true) {
-            self.note(&Event::Paused(Reason::Locked));
+            self.note(&Event::Paused(reason));
         }
+    }
+
+    /// What waits for the bucket has reached its limit.
+    fn full(&self) -> bool {
+        self.upload.as_ref().is_some_and(upload::Upload::full)
     }
 
     fn resumed(&mut self) {
@@ -585,10 +603,17 @@ impl Sink {
         }
         // Without an archive, or with another recorder at work, trying again
         // would not help.
-        let (recorder, notes) = location
+        let store = location
             .open()
-            .and_then(Recorder::open)
             .map_err(|e| Final::error(format!("{e:#}")))?;
+        let storage = store
+            .storage()
+            .map_err(|e| Final::error(format!("{e:#}")))?;
+        let (recorder, notes) =
+            Recorder::open(store.clone()).map_err(|e| Final::error(format!("{e:#}")))?;
+        let upload = storage
+            .map(|config| upload::Upload::start(&store, &config))
+            .transpose()?;
         for note in notes {
             eprintln!("{note}");
         }
@@ -614,6 +639,7 @@ impl Sink {
         Ok(Self::Archive(Box::new(ArchiveSink {
             recorder,
             audio,
+            upload,
             listening,
             full: (!options.keep_all)
                 .then(|| Dedup::new(if av1 { dedup::VIDEO } else { dedup::FULL })),
@@ -661,9 +687,9 @@ impl Sink {
         }
     }
 
-    fn paused(&mut self) {
+    fn paused(&mut self, reason: Reason) {
         match self {
-            Self::Archive(archive) => archive.paused(),
+            Self::Archive(archive) => archive.paused(reason),
             Self::Plain(_, Some(bench)) => bench.reset(),
             _ => {}
         }
@@ -679,6 +705,10 @@ impl Sink {
         if let Self::Archive(archive) = self {
             archive.resumed();
         }
+    }
+
+    fn full(&self) -> bool {
+        matches!(self, Self::Archive(archive) if archive.full())
     }
 
     fn tick(&mut self) -> Result<()> {
@@ -837,14 +867,28 @@ fn capture_loop(
     let mut none = false;
     let mut round = 0;
     let mut next = Instant::now();
+    let mut full = false;
     loop {
         sink.tick()?;
-        if lock.is_locked() {
-            ensure!(!interval.is_zero(), "the screen is locked");
+        if sink.full() != full {
+            full = !full;
+            if full {
+                let said = "what waits to be sent to the bucket reached its limit: recording paused until it is sent";
+                eprintln!("{said}");
+                service::notify_text(&format!("Recording paused: {said}."));
+            } else {
+                eprintln!("sent enough to the bucket, recording again");
+            }
+        }
+        let locked = lock.is_locked();
+        if locked || full {
+            ensure!(!interval.is_zero(), "{}", if locked { "the screen is locked" } else { "the upload buffer is full" });
             if !paused {
-                eprintln!("screen locked, capture paused");
+                if locked {
+                    eprintln!("screen locked, capture paused");
+                }
                 paused = true;
-                sink.paused();
+                sink.paused(if locked { Reason::Locked } else { Reason::Buffer });
             }
             if stop.wait_for_next(&mut next, interval) {
                 return Ok(());
@@ -852,7 +896,7 @@ fn capture_loop(
             continue;
         }
         if paused {
-            eprintln!("screen unlocked, capture resumed");
+            eprintln!("capture resumed");
             paused = false;
         }
         sink.resumed();
@@ -864,7 +908,7 @@ fn capture_loop(
         // check above takes over in the next round.
         if lock.is_locked() {
             ensure!(!interval.is_zero(), "the screen is locked");
-            sink.paused();
+            sink.paused(Reason::Locked);
             if stop.wait_for_next(&mut next, interval) {
                 return Ok(());
             }

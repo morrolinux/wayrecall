@@ -13,6 +13,7 @@ pub mod manifest;
 pub mod pack;
 pub mod passphrase;
 pub mod record;
+pub mod remote;
 pub mod retention;
 pub mod settings;
 pub mod signed;
