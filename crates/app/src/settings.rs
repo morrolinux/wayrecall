@@ -109,8 +109,10 @@ pub struct Panel {
     /// How this app shows things: saved as soon as changed.
     prefs: Prefs,
     /// What the archive takes now.
-    measuring: Option<Pending<u64>>,
+    measuring: Option<Pending<(u64, u64)>>,
+    /// What the archive takes on this PC, and with what is in the bucket.
     used: Option<u64>,
+    used_in_all: Option<u64>,
     storage: crate::storage::Storage,
 }
 
@@ -136,7 +138,12 @@ impl Panel {
         let problem = (!problems.is_empty()).then(|| problems.join("; "));
         let recorder = recorder();
         let folder = archive.clone();
-        let measuring = Some(later(ctx, move || estimate::on_disk(&folder)));
+        let measuring_store = store.clone();
+        let measuring = Some(later(ctx, move || {
+            // As under the search: what is in the bucket counts too.
+            let here = estimate::on_disk(&folder);
+            (here, here + estimate::in_bucket(&measuring_store))
+        }));
         let mut panel = Self {
             tab: Tab::Recorder,
             store,
@@ -155,6 +162,7 @@ impl Panel {
             prefs,
             measuring,
             used: None,
+            used_in_all: None,
             storage,
         };
         panel.look(ctx);
@@ -204,8 +212,9 @@ impl Panel {
             self.service = service;
             self.looking = None;
         }
-        if let Some(used) = take(&self.measuring) {
-            self.used = Some(used);
+        if let Some((here, all)) = take(&self.measuring) {
+            self.used = Some(here);
+            self.used_in_all = Some(all);
             self.measuring = None;
         }
         if let Some((what, pending)) = &self.doing {
@@ -773,7 +782,7 @@ impl Panel {
                 }
                 ui.end_row();
                 ui.label("Now");
-                match self.used {
+                match self.used_in_all {
                     Some(used) => ui.label(estimate::size(used as f64)),
                     None => ui.weak("…"),
                 };

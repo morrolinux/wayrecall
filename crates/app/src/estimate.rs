@@ -209,11 +209,15 @@ pub fn by_day(store: &wayrecall_core::store::Store, archive: &Path) -> BTreeMap<
 
 /// What the archive takes: its folder, and what is in the bucket.
 pub fn in_all(store: &wayrecall_core::store::Store, archive: &Path) -> u64 {
-    let away = match store.storage() {
+    on_disk(archive) + in_bucket(store)
+}
+
+/// What is in the bucket and not here, if the archive goes to one.
+pub fn in_bucket(store: &wayrecall_core::store::Store) -> u64 {
+    match store.storage() {
         Ok(Some(_)) => wayrecall_core::remote::in_bucket(store).map_or(0, |(_, bytes)| bytes),
         _ => 0,
-    };
-    on_disk(archive) + away
+    }
 }
 
 /// What the folder takes now, all of it.
