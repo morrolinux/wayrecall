@@ -28,6 +28,7 @@ enum Tab {
     Audio,
     Keep,
     Storage,
+    Shortcuts,
 }
 
 /// How the service is, as systemd says.
@@ -229,6 +230,7 @@ impl Panel {
                     (Tab::Audio, "Audio"),
                     (Tab::Keep, "Keep"),
                     (Tab::Storage, "Storage"),
+                    (Tab::Shortcuts, "Shortcuts"),
                 ] {
                     ui.selectable_value(&mut self.tab, tab, name);
                 }
@@ -243,6 +245,7 @@ impl Panel {
                     Tab::Audio => self.audio_tab(ui),
                     Tab::Keep => self.keep_tab(ui),
                     Tab::Storage => self.storage.show(ui, self.used, self.service.installed),
+                    Tab::Shortcuts => self.shortcuts_tab(ui),
                 }
             });
             ui.separator();
@@ -531,6 +534,68 @@ impl Panel {
                     ui.weak("In this app, at once.");
                 });
                 ui.end_row();
+            });
+    }
+
+    fn shortcuts_tab(&mut self, ui: &mut Ui) {
+        ui.label(egui::RichText::new("In a scene").strong());
+        ui.weak("The wheel over the lanes, with a key held. A key taken is swapped.");
+        ui.add_space(4.0);
+        egui::Grid::new("shortcuts")
+            .num_columns(2)
+            .spacing([24.0, 8.0])
+            .show(ui, |ui| {
+                use crate::prefs::WheelDoes;
+                for (does, name, about) in [
+                    (
+                        WheelDoes::Zoom,
+                        "More or less of the time",
+                        "Around the pointer: out to see before and after the scene, \
+                         in to see less.",
+                    ),
+                    (
+                        WheelDoes::Pan,
+                        "Earlier or later",
+                        "As long as shown, through the day; the wheel sideways too, \
+                         or the bar that shows near the bottom of the lanes.",
+                    ),
+                    (
+                        WheelDoes::Jog,
+                        "The moment, a little",
+                        "As a jog wheel: the line moves with the wheel, and the time \
+                         shown follows it.",
+                    ),
+                ] {
+                    ui.label(name);
+                    ui.vertical(|ui| {
+                        let mut keys = self.prefs.wheel_keys();
+                        if let Some(key) = modifier(ui, keys.get(does)) {
+                            keys.set(does, key);
+                            self.prefs.set_wheel_keys(keys);
+                            self.prefs.save();
+                        }
+                        ui.weak(about);
+                    });
+                    ui.end_row();
+                }
+                for (keys, what) in [
+                    ("Space", "Play or pause"),
+                    ("A", "Faster, twice each time"),
+                    ("← →", "The picture before, the next one"),
+                    (
+                        "Enter, Shift+Enter",
+                        "In the search: where the words are next, before",
+                    ),
+                    ("Esc", "All screens again, then out of the scene"),
+                    (
+                        "Wheel on a screen alone",
+                        "Magnify; with Ctrl up and down, with Shift sideways",
+                    ),
+                ] {
+                    ui.monospace(keys);
+                    ui.label(what);
+                    ui.end_row();
+                }
             });
     }
 
@@ -846,6 +911,20 @@ pub(crate) fn wayrecall(recorder: &Path, archive: &Path, args: &[String]) -> Res
 }
 
 /// A gear, for the settings.
+/// A key to hold with the wheel over the lanes: the one chosen, if changed.
+/// One taken by something else goes to what had this one.
+fn modifier(ui: &mut Ui, now: crate::prefs::Modifier) -> Option<crate::prefs::Modifier> {
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        for k in crate::prefs::Modifier::ALL {
+            if ui.radio(now == k, format!("{}+wheel", k.name())).clicked() && k != now {
+                chosen = Some(k);
+            }
+        }
+    });
+    chosen
+}
+
 pub fn gear(p: &egui::Painter, r: egui::Rect, c: Color32) {
     let center = r.center();
     let outer = r.width() / 2.0;

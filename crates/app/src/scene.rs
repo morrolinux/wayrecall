@@ -108,6 +108,8 @@ const THUMBS_FROM: u64 = 64;
 /// Moved by hand this recently, screens are shown small: they come at once,
 /// and the large picture only where the time stops.
 const SETTLE: Duration = Duration::from_millis(150);
+/// The least time the lanes show, zoomed in.
+const LEAST_MS: u64 = 10_000;
 
 pub struct View {
     date: Date,
@@ -131,13 +133,17 @@ pub struct View {
     last: HashMap<String, egui::TextureHandle>,
     /// Over this scene only.
     pub search: SearchState,
+    /// The scene as it was found, before more or less of the time was shown.
+    found_as: (u64, u64),
 }
 
 impl View {
     /// With the words searched for over all scenes, if any.
     pub fn new(date: Date, scene: Scene, at: u64, alone: Option<String>, words: &str) -> Self {
         let search = SearchState::within(scene.start, scene.end - 1, words);
+        let found_as = (scene.start, scene.end);
         Self {
+            found_as,
             date,
             scene,
             at,
@@ -173,6 +179,100 @@ impl View {
     fn when(&self, m: &Match) -> u64 {
         m.first.clamp(self.scene.start, self.scene.end - 1)
     }
+}
+
+/// More or less of the day, the moment under the pointer staying where it
+/// is: `factor` above 1 shows more.
+fn stretch(view: &mut View, day: &Day, anchor: u64, share: f32, factor: f32) {
+    let (first, last) = recorded(view, day);
+    let before = (view.scene.end - view.scene.start) as f64;
+    let length = (before * factor as f64)
+        .round()
+        .clamp(LEAST_MS as f64, (last - first) as f64) as u64;
+    let start = anchor
+        .saturating_sub((length as f64 * share as f64) as u64)
+        .clamp(first, last - length);
+    set_time(view, day, start, start + length);
+}
+
+/// Earlier or later by `ms`, as long as before, within what was recorded.
+fn slide(view: &mut View, day: &Day, ms: i64) {
+    let (first, last) = recorded(view, day);
+    let length = view.scene.end - view.scene.start;
+    let start = view
+        .scene
+        .start
+        .saturating_add_signed(ms)
+        .clamp(first, last.saturating_sub(length).max(first));
+    set_time(view, day, start, start + length);
+}
+
+/// The moment shown, earlier or later by `ms`; past the time shown, the
+/// time follows it.
+fn jog_by(open: &mut Open, view: &mut View, day: &Day, ms: i64) {
+    let (first, last) = recorded(view, day);
+    let at = view.at.saturating_add_signed(ms).clamp(first, last - 1);
+    if at < view.scene.start {
+        slide(view, day, -((view.scene.start - at) as i64));
+    } else if at >= view.scene.end {
+        slide(view, day, (at + 1 - view.scene.end) as i64);
+    }
+    seek(open, view, at);
+}
+
+/// From the first thing recorded that day to the last, and the scene as
+/// found: past them there is nothing to see.
+fn recorded(view: &View, day: &Day) -> (u64, u64) {
+    let (date_start, date_end) = times::bounds(view.date);
+    let times = day
+        .shots
+        .iter()
+        .map(|s| (s.unix_ms, s.unix_ms + 1))
+        .chain(day.pages.iter().map(|p| (p.unix_ms, p.unix_ms + 1)))
+        .chain(day.said.iter().map(|s| (s.unix_ms, s.end())))
+        // The longest piece of sound lasts 30 seconds.
+        .chain(day.sounds.iter().map(|s| (s.unix_ms, s.unix_ms + 30_000)))
+        .filter(|(t, _)| (date_start..date_end).contains(t));
+    let (first, last) = times.fold(view.found_as, |(a, b), (s, e)| (a.min(s), b.max(e)));
+    (
+        first.max(date_start),
+        last.min(date_end).max(first + LEAST_MS),
+    )
+}
+
+/// The scene from `start` to `end`: the screens and tracks seen in it too,
+/// those of the scene as found first.
+fn set_time(view: &mut View, day: &Day, start: u64, end: u64) {
+    if (start, end) == (view.scene.start, view.scene.end) {
+        return;
+    }
+    let scene = &mut view.scene;
+    scene.start = start;
+    scene.end = end;
+    let within = |t: &u64| (start..end).contains(t);
+    for name in day
+        .shots
+        .iter()
+        .filter(|s| within(&s.unix_ms))
+        .map(|s| &s.screen)
+        .chain(
+            day.pages
+                .iter()
+                .filter(|p| within(&p.unix_ms))
+                .map(|p| &p.screen),
+        )
+    {
+        if !scene.screens.contains(name) {
+            scene.screens.push(name.clone());
+        }
+    }
+    for said in day.said.iter().filter(|s| within(&s.unix_ms)) {
+        if !scene.tracks.contains(&said.track) {
+            scene.tracks.push(said.track.clone());
+        }
+    }
+    view.search.within = Some((start, end - 1));
+    view.at = view.at.clamp(start, end - 1);
 }
 
 /// Goes to where the words are next, or before.
@@ -737,6 +837,18 @@ fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
         left.colored_label(left.visuals().warn_fg_color, problem);
     }
     let mut right = part(ui, egui::Layout::right_to_left(egui::Align::Center));
+    if (view.scene.start, view.scene.end) != view.found_as {
+        let (start, end) = view.found_as;
+        let back = right.button("Scene as found").on_hover_text(format!(
+            "{} to {}; {}+wheel over the lanes shows more or less",
+            times::clock(start),
+            times::clock(end),
+            open.prefs.wheel_keys().zoom.name()
+        ));
+        if back.clicked() {
+            set_time(view, day, start, end);
+        }
+    }
     if let Some(name) = view.alone.clone() {
         let shown = open.prefs.label(&name);
         if right.button(format!("{shown}: show all screens")).clicked() {
@@ -794,6 +906,67 @@ fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
         .fold(*LANE_NAME.start(), f32::max)
         .min(*LANE_NAME.end());
     let time = Rect::from_min_max(pos2(rect.left() + widest, rect.top()), rect.max);
+    // The wheel with its key: more or less of the time, around the pointer;
+    // with the other, or sideways, earlier or later.
+    let keys = open.prefs.wheel_keys();
+    let pointer = ui
+        .input(|i| i.pointer.hover_pos())
+        .filter(|p| time.contains(*p));
+    if let Some(p) = pointer {
+        let (mut by, mut along, mut jog) = (0.0, 0.0, 0.0);
+        for event in ui.input(|i| i.events.clone()) {
+            if let egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } = event
+            {
+                let step = match unit {
+                    egui::MouseWheelUnit::Point => 1.0,
+                    egui::MouseWheelUnit::Line => 40.0,
+                    egui::MouseWheelUnit::Page => time.width(),
+                };
+                // Some desktops turn the wheel sideways with a key held.
+                let either = if delta.y != 0.0 { delta.y } else { delta.x };
+                if keys.zoom.held(&modifiers) {
+                    by += either * step;
+                } else if keys.pan.held(&modifiers) {
+                    along += either * step;
+                } else if keys.jog.held(&modifiers) {
+                    jog += either * step;
+                } else if modifiers.is_none() {
+                    along += delta.x * step;
+                }
+            }
+        }
+        if by != 0.0 {
+            let share = ((p.x - time.left()) / time.width()).clamp(0.0, 1.0);
+            let length = (view.scene.end - view.scene.start) as f32;
+            let anchor = view.scene.start + (length * share) as u64;
+            stretch(view, day, anchor, share, (-by * 0.004).exp());
+        }
+        if along != 0.0 {
+            // As far in time as the wheel went in points: down or left, later.
+            let per_point =
+                (view.scene.end - view.scene.start) as f64 / time.width().max(1.0) as f64;
+            slide(view, day, (-along as f64 * per_point) as i64);
+        }
+        if jog != 0.0 {
+            // Half as far as the wheel went, in points: fine enough for one
+            // picture at a time, zoomed in. Down, later, as it slides.
+            let per_point =
+                (view.scene.end - view.scene.start) as f64 / time.width().max(1.0) as f64;
+            let ms = (-jog as f64 * 0.5 * per_point) as i64;
+            let ms = if ms == 0 { -jog.signum() as i64 } else { ms };
+            jog_by(open, view, day, ms);
+        }
+    }
+    let scene = view.scene.clone();
+    // A lane more: room for it from the next frame.
+    if scene.screens.len() + scene.tracks.len() != rows {
+        ui.ctx().request_repaint();
+    }
     let length = (scene.end - scene.start).max(1) as f32;
     let x = |at: u64| {
         let share = at.saturating_sub(scene.start) as f32 / length;
@@ -920,7 +1093,77 @@ fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
         let share = ((p.x - time.left()) / time.width()).clamp(0.0, 1.0);
         seek(open, view, scene.start + (length * share) as u64);
     }
-    ui.add_space(4.0);
+    scrollbar(view, day, ui, rect, time);
+}
+
+/// Below the lanes, shown when the pointer comes near: where in the day the
+/// time shown is, to drag.
+fn scrollbar(view: &mut View, day: &Day, ui: &mut Ui, lanes: Rect, time: Rect) {
+    const TALL: f32 = 8.0;
+    const NEAR: f32 = 24.0;
+    let (strip, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), TALL + 4.0),
+        Sense::click_and_drag(),
+    );
+    let track = Rect::from_x_y_ranges(
+        time.x_range(),
+        strip.center().y - TALL / 2.0..=strip.center().y + TALL / 2.0,
+    );
+    let (first, last) = recorded(view, day);
+    let whole = (last - first).max(1) as f32;
+    let shown = (view.scene.end - view.scene.start) as f32;
+    // All of it shown: nothing to scroll.
+    if shown >= whole {
+        return;
+    }
+    let x = |at: u64| track.left() + track.width() * (at.saturating_sub(first) as f32 / whole);
+    let wide = (track.width() * shown / whole).max(24.0);
+    let left = x(view.scene.start).min(track.right() - wide);
+    let thumb = Rect::from_min_size(pos2(left, track.top()), vec2(wide, TALL));
+    let near = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| {
+        time.x_range().contains(p.x) && p.y >= lanes.bottom() - NEAR && p.y <= strip.bottom()
+    });
+    let shows = ui
+        .ctx()
+        .animate_bool(response.id.with("shows"), near || response.dragged());
+    if shows <= 0.0 {
+        return;
+    }
+    // A press outside the handle takes it there, by its middle.
+    if response.drag_started() || response.clicked() {
+        if let Some(p) = response
+            .interact_pointer_pos()
+            .filter(|p| !thumb.contains(*p))
+        {
+            let share = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            let middle = first + (whole * share) as u64;
+            let start = middle.saturating_sub(shown as u64 / 2);
+            slide(view, day, start as i64 - view.scene.start as i64);
+        }
+    }
+    if response.dragged() {
+        let dx = response.drag_delta().x;
+        slide(view, day, (dx * whole / track.width()) as i64);
+    }
+    let hot = response.dragged() || response.hovered();
+    let painter = ui.painter();
+    painter.rect_filled(
+        track,
+        TALL / 2.0,
+        ui.visuals().faint_bg_color.gamma_multiply(shows),
+    );
+    let fill = if hot { ACCENT } else { Color32::from_gray(120) };
+    painter.rect_filled(thumb, TALL / 2.0, fill.gamma_multiply(shows));
+    // The moment shown, on the bar too.
+    let at = x(view.at);
+    painter.vline(
+        at,
+        track.y_range(),
+        Stroke::new(1.5, ACCENT.gamma_multiply(shows)),
+    );
+    if hot {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
 }
 
 /// What was said, or the text of the screen shown alone.
@@ -1061,5 +1304,78 @@ fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
     }
     if let Some(at) = to {
         seek(open, view, at);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(date: Date) -> View {
+        let (day, _) = times::bounds(date);
+        let start = day + 10 * 3_600_000;
+        let scene = Scene {
+            start,
+            end: start + 600_000,
+            screens: vec!["DP-1".into()],
+            cover: None,
+            tracks: Vec::new(),
+        };
+        View::new(date, scene, start + 300_000, None, "")
+    }
+
+    #[test]
+    fn the_time_under_the_pointer_stays() {
+        let date: Date = "2026-12-06".parse().unwrap();
+        let mut v = view(date);
+        // Something said an hour before the scene, and ten minutes after.
+        let mut day = Day::default();
+        let (first, last) = (v.found_as.0 - 3_600_000, v.found_as.1 + 600_000);
+        for t in [first, last - 1000] {
+            day.said.push(wayrecall_view::Said {
+                unix_ms: t,
+                ms: 1000,
+                track: "microphone".into(),
+                text: "hello".into(),
+            });
+        }
+        // A quarter of the way: there it stays, twice as long.
+        let anchor = v.scene.start + 150_000;
+        stretch(&mut v, &day, anchor, 0.25, 2.0);
+        assert_eq!(v.scene.end - v.scene.start, 1_200_000);
+        assert_eq!(v.scene.start + 300_000, anchor);
+        assert_eq!(v.search.within, Some((v.scene.start, v.scene.end - 1)));
+        // Not past what was recorded, nor shorter than the least.
+        stretch(&mut v, &day, first, 0.0, 1000.0);
+        assert_eq!((v.scene.start, v.scene.end), (first, last));
+        stretch(&mut v, &day, first + 5_000, 0.5, 0.0);
+        assert_eq!((v.scene.start, v.scene.end), (first, first + LEAST_MS));
+        assert!(v.scene.contains(v.at));
+        // Sliding keeps the length, and stops at the ends.
+        slide(&mut v, &day, 60_000);
+        assert_eq!(
+            (v.scene.start, v.scene.end),
+            (first + 60_000, first + 60_000 + LEAST_MS)
+        );
+        slide(&mut v, &day, i64::MAX / 2);
+        assert_eq!((v.scene.start, v.scene.end), (last - LEAST_MS, last));
+        slide(&mut v, &day, -i64::MAX / 2);
+        assert_eq!(v.scene.start, first);
+    }
+
+    #[test]
+    fn screens_seen_around_join() {
+        let date: Date = "2026-12-06".parse().unwrap();
+        let mut v = view(date);
+        let mut day = Day::default();
+        day.said.push(wayrecall_view::Said {
+            unix_ms: v.scene.end + 60_000,
+            ms: 1000,
+            track: "microphone".into(),
+            text: "hello".into(),
+        });
+        let (start, end) = (v.scene.start, v.scene.end + 120_000);
+        set_time(&mut v, &day, start, end);
+        assert_eq!(v.scene.tracks, ["microphone"]);
     }
 }

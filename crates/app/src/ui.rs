@@ -745,6 +745,9 @@ impl eframe::App for App {
                 o.prefs.monitors = p.monitors.clone();
                 o.prefs.monitor_names = p.monitor_names;
                 o.prefs.hours = p.hours;
+                o.prefs.time_zoom = p.time_zoom;
+                o.prefs.time_pan = p.time_pan;
+                o.prefs.time_jog = p.time_jog;
             }
             if !open {
                 self.settings = None;
