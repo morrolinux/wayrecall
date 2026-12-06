@@ -5317,6 +5317,7 @@ dependencies = [
  "wayrecall-core",
  "wayrecall-index",
  "wayrecall-ocr",
+ "wayrecall-redact",
  "wayrecall-speech",
  "wayrecall-storage",
  "wayrecall-video",
@@ -5408,6 +5409,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ort",
+]
+
+[[package]]
+name = "wayrecall-redact"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "tempfile",
+ "wayrecall-core",
 ]
 
 [[package]]

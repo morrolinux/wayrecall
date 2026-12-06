@@ -7,6 +7,7 @@ mod composite;
 mod estimate;
 mod frames;
 mod home;
+mod mcp;
 mod player;
 mod prefs;
 mod save;

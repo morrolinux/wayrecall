@@ -10,7 +10,7 @@ use crate::bytes::{from_hex, random, to_hex};
 use crate::crypt;
 
 /// The EFF large wordlist (CC BY 3.0 US), 7776 words.
-const WORDLIST: &str = include_str!("wordlist.txt");
+pub const WORDLIST: &str = include_str!("wordlist.txt");
 const WORDS: usize = 7;
 
 /// About 90 bits.

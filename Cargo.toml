@@ -21,6 +21,7 @@ signal-hook = "0.3"
 jiff = "0.2"
 wayrecall-index = { path = "crates/index" }
 wayrecall-ocr = { path = "crates/ocr" }
+wayrecall-redact = { path = "crates/redact" }
 wayrecall-audio = { path = "crates/audio" }
 wayrecall-speech = { path = "crates/speech" }
 wayrecall-view = { path = "crates/view" }
@@ -32,7 +33,7 @@ zeroize = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [workspace]
-members = ["crates/core", "crates/storage", "crates/ocr", "crates/index", "crates/onnx", "crates/audio", "crates/speech", "crates/view", "crates/app", "crates/video"]
+members = ["crates/core", "crates/storage", "crates/ocr", "crates/index", "crates/onnx", "crates/audio", "crates/speech", "crates/view", "crates/app", "crates/video", "crates/redact"]
 
 # Argon2 is unusably slow without optimisation.
 [profile.dev.package."*"]

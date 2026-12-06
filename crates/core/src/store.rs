@@ -328,6 +328,22 @@ impl Store {
         Ok(total)
     }
 
+    /// What an MCP client may see; the defaults, where none was set.
+    pub fn mcp(&self) -> Result<crate::mcp::Mcp> {
+        let path = self.path("mcp.json");
+        if !path.exists() {
+            return Ok(crate::mcp::Mcp::default());
+        }
+        let mcp: crate::mcp::Mcp = read_json(&path)?;
+        mcp.check()?;
+        Ok(mcp)
+    }
+
+    pub fn set_mcp(&self, mcp: &crate::mcp::Mcp) -> Result<()> {
+        mcp.check()?;
+        write_json(&self.path("mcp.json"), mcp)
+    }
+
     /// The defaults, where none was set.
     pub fn settings(&self) -> Result<Settings> {
         let path = self.path("settings.json");

@@ -355,3 +355,16 @@ fn speech_is_found_where_it_was_said() {
     assert!(find(&index, "urgente domani").is_empty());
     assert_eq!(find(&index, "fattura urgente").len(), 3);
 }
+
+#[test]
+fn recent_lines_each_once() {
+    let mut case = Case::new();
+    case.page("A", T, &["first line", "shared"]);
+    case.page("A", T + 60_000, &["shared", "last line"]);
+    let (index, _) = case.index();
+    assert_eq!(
+        index.recent_lines(10).unwrap(),
+        ["last line", "shared", "first line"]
+    );
+    assert_eq!(index.recent_lines(1).unwrap(), ["last line"]);
+}

@@ -238,6 +238,18 @@ impl Index {
     /// Moments when every word was on the same screen, newest first. Words
     /// match from their beginning, whatever the accents; "quoted words" match
     /// in that order.
+    /// The last lines read or heard, each once, at most `limit`: to learn
+    /// what is usual on this screen.
+    pub fn recent_lines(&self, limit: usize) -> Result<Vec<String>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT text FROM lines ORDER BY id DESC LIMIT ?1")?;
+        let lines = statement
+            .query_map([i64::try_from(limit)?], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(lines)
+    }
+
     pub fn search(&self, words: &str, from: u64, to: u64, limit: usize) -> Result<Vec<Hit>> {
         query::search(&self.db, words, from, to, limit)
     }

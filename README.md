@@ -40,6 +40,18 @@ wayrecall change-passphrase
 
 Text is read on the PC, from every full picture stored, by a background thread at the lowest priority (`--no-ocr` turns it off). Passwords and messages on the screen are read too, and text is kept 90 days against 5 for pictures: use `wayrecall retention --text DAYS`. Reading adds about 160 MB of memory and is limited to 40% of one core on average; when a screen changes faster, some pictures are not read. The search index is encrypted and can be deleted at any time.
 
+What an MCP client may see is set in the app (Settings, MCP) or in `mcp.json` in the archive; **the MCP server itself is not there yet**. It will answer only for the time chosen there, and does not start at login unless asked. Secrets in the text are hidden from it, as `[password]`, `[token]`…: keys in known formats, values after a name (`password: x`), cards and IBANs by their check, this archive's own keys, long random strings, words unlike those usually read on this PC (learned from the search index), words near a label such as "Password" or "PIN", and passwords given to be recognised. **It is not perfect**: a password made of words, alone on screen and not given, goes through. Prefer a model that runs on this PC, and passwords made by a password manager.
+
+```
+wayrecall search --redact WORDS         # as an MCP client would see it
+wayrecall redact add [--stdin]          # a password to hide; no passphrase needed
+wayrecall redact import EXPORT.csv      # those of a password manager's export
+wayrecall redact stats                  # how much each way finds, to choose the thresholds
+wayrecall redact status | remove | forget
+```
+
+Passwords given are kept as hashes keyed with a salt of the archive, each encrypted to the account; giving one needs no passphrase.
+
 Building downloads a precompiled ONNX Runtime (checked by hash), and the program needs glibc 2.39. Recognition models: PP-OCRv6 tiny, Apache-2.0, see `crates/ocr/models`.
 
 Audio is recorded only when asked for, and **other people are recorded too**:

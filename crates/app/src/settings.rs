@@ -29,6 +29,7 @@ enum Tab {
     Keep,
     Storage,
     Shortcuts,
+    Mcp,
 }
 
 /// How the service is, as systemd says.
@@ -114,6 +115,7 @@ pub struct Panel {
     used: Option<u64>,
     used_in_all: Option<u64>,
     storage: crate::storage::Storage,
+    mcp: crate::mcp::McpTab,
 }
 
 impl Panel {
@@ -134,6 +136,8 @@ impl Panel {
             Retention::default()
         });
         let (storage, trouble) = crate::storage::Storage::new(ctx, store.clone());
+        problems.extend(trouble);
+        let (mcp, trouble) = crate::mcp::McpTab::new(store.clone());
         problems.extend(trouble);
         let problem = (!problems.is_empty()).then(|| problems.join("; "));
         let recorder = recorder();
@@ -164,6 +168,7 @@ impl Panel {
             used: None,
             used_in_all: None,
             storage,
+            mcp,
         };
         panel.look(ctx);
         panel
@@ -240,6 +245,7 @@ impl Panel {
                     (Tab::Keep, "Keep"),
                     (Tab::Storage, "Storage"),
                     (Tab::Shortcuts, "Shortcuts"),
+                    (Tab::Mcp, "MCP"),
                 ] {
                     ui.selectable_value(&mut self.tab, tab, name);
                 }
@@ -255,6 +261,7 @@ impl Panel {
                     Tab::Keep => self.keep_tab(ui),
                     Tab::Storage => self.storage.show(ui, self.used, self.service.installed),
                     Tab::Shortcuts => self.shortcuts_tab(ui),
+                    Tab::Mcp => self.mcp.show(ui),
                 }
             });
             ui.separator();
@@ -265,12 +272,11 @@ impl Panel {
                 ui.weak(said);
             }
             ui.horizontal(|ui| {
-                let changed = self.settings != self.saved
-                    || self.retention != self.kept
-                    || self.storage.changed();
-                let note = if changed && self.service.active {
+                let recording = self.recording_changed();
+                let changed = recording || self.mcp.changed();
+                let note = if recording && self.service.active {
                     "Saving starts the recorder again with them."
-                } else if changed {
+                } else if recording {
                     "The recorder reads them when it starts."
                 } else {
                     ""
@@ -310,8 +316,14 @@ impl Panel {
         open
     }
 
+    /// Whether what the recorder reads changed: MCP settings are not its.
+    fn recording_changed(&self) -> bool {
+        self.settings != self.saved || self.retention != self.kept || self.storage.changed()
+    }
+
     /// Whether all went well.
     fn save(&mut self, ctx: &egui::Context) -> bool {
+        let restart = self.recording_changed() && self.service.active;
         let written = self
             .store
             .set_settings(&self.settings)
@@ -321,7 +333,8 @@ impl Panel {
                     .set_retention(&self.retention)
                     .map_err(|e| format!("keeping: {e:#}"))
             })
-            .and_then(|()| self.storage.save());
+            .and_then(|()| self.storage.save())
+            .and_then(|()| self.mcp.save());
         if let Err(e) = written {
             self.problem = Some(e);
             return false;
@@ -329,7 +342,7 @@ impl Panel {
         self.saved = self.settings.clone();
         self.kept = self.retention.clone();
         self.problem = None;
-        if self.service.active {
+        if restart {
             // In the background: it outlives this panel.
             later(ctx, || systemctl(&["restart", UNIT]));
         }

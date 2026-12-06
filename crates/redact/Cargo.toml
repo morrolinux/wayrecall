@@ -1,0 +1,13 @@
+[package]
+name = "wayrecall-redact"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Secrets found in text read from the screen, and that text without them"
+
+[dependencies]
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+wayrecall-core = { path = "../core" }
+
+[dev-dependencies]
+tempfile = "3"

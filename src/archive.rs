@@ -507,6 +507,11 @@ pub struct Search {
     /// Also save the picture or the sound of each moment here, as plain files.
     #[arg(long, value_name = "DIR")]
     export: Option<PathBuf>,
+    /// Show passwords, keys and the like found in the text as [password],
+    /// [token]..., as an MCP client would see them: see `wayrecall redact`.
+    /// The words searched for still find them.
+    #[arg(long)]
+    redact: bool,
 }
 
 /// The words as typed: the shell took the quotes of "two words".
@@ -542,6 +547,14 @@ pub fn search(location: &Location, unlock: &Unlock, search: &Search) -> Result<(
     index.expire(since)?;
     let (_, problems) = index.update(&reader, since)?;
     let hits = index.search(&query(&search.words), from, to, search.limit)?;
+    let redactor = match search.redact {
+        true => Some(crate::redaction::redactor(&store, &account, &index)?),
+        false => None,
+    };
+    let shown = |text: &str| match &redactor {
+        Some(r) => r.redact(text),
+        None => text.to_owned(),
+    };
     for hit in &hits {
         let (first, last) = (local(hit.first)?, local(hit.last)?);
         let until = match (hit.first == hit.last, first.date() == last.date()) {
@@ -552,10 +565,10 @@ pub fn search(location: &Location, unlock: &Unlock, search: &Search) -> Result<(
         println!(
             "{}{until}  {}",
             first.strftime("%F %T"),
-            printable(&hit.source)
+            printable(&shown(&hit.source))
         );
         for line in &hit.lines {
-            println!("    {}", printable(line));
+            println!("    {}", printable(&shown(line)));
         }
     }
     eprintln!("{} moments", hits.len());

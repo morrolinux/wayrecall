@@ -7,6 +7,7 @@ mod listening;
 mod lock;
 mod prompt;
 mod reading;
+mod redaction;
 mod service;
 mod speech_model;
 mod storage;
@@ -151,6 +152,12 @@ enum Command {
         #[command(subcommand)]
         action: storage::Action,
     },
+    /// Passwords to hide wherever they are read, and what is hidden from MCP
+    /// clients.
+    Redact {
+        #[command(subcommand)]
+        action: redaction::Action,
+    },
     /// Replace the passphrase.
     ChangePassphrase {
         #[command(flatten)]
@@ -272,6 +279,7 @@ fn command() -> Result<()> {
         Command::Audio { state } => audio::switch(state == archive::OnOff::On),
         Command::Speech { action } => speech_model::run(&action),
         Command::Storage { action } => storage::run(&action, location),
+        Command::Redact { action } => redaction::run(&action, location),
         Command::ChangePassphrase { unlock } => archive::change_passphrase(location, &unlock),
     }
 }
