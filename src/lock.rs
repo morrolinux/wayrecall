@@ -15,10 +15,12 @@ pub struct LockMonitor {
     runtime: tokio::runtime::Runtime,
     connection: Option<Connection>,
     warned: bool,
+    /// What happens when the lock cannot be told, said once.
+    unknown: &'static str,
 }
 
 impl LockMonitor {
-    pub fn new() -> Result<Self> {
+    pub fn new(unknown: &'static str) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -27,6 +29,7 @@ impl LockMonitor {
             runtime,
             connection: None,
             warned: false,
+            unknown,
         })
     }
 
@@ -37,7 +40,10 @@ impl LockMonitor {
             Err(e) => {
                 self.connection = None;
                 if !self.warned {
-                    eprintln!("cannot tell whether the screen is locked, it will be captured even then: {e:#}");
+                    eprintln!(
+                        "cannot tell whether the screen is locked, {}: {e:#}",
+                        self.unknown
+                    );
                     self.warned = true;
                 }
                 false

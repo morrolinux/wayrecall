@@ -258,6 +258,8 @@ pub struct Open {
     /// The options of the search are open.
     options: bool,
     troubles: VecDeque<String>,
+    /// To start the MCP server once unlocked, if asked for in the settings.
+    mcp_start: Option<(Zeroizing<String>, std::path::PathBuf)>,
 }
 
 impl Open {
@@ -360,7 +362,24 @@ impl Open {
     fn take(&mut self, ctx: &egui::Context) -> Option<String> {
         for answer in self.worker.answers() {
             match answer {
-                Answer::Unlocked(dates) => self.dates = dates,
+                Answer::Unlocked(dates) => {
+                    self.dates = dates;
+                    if let Some((passphrase, archive)) = self.mcp_start.take() {
+                        let store = self.store.clone();
+                        std::thread::spawn(move || {
+                            let Some(recorder) = crate::settings::recorder() else {
+                                return;
+                            };
+                            if !crate::mcp::running(&store) {
+                                if let Err(e) =
+                                    crate::mcp::start(&recorder, &archive, &store, &passphrase)
+                                {
+                                    eprintln!("MCP server: {e}");
+                                }
+                            }
+                        });
+                    }
+                }
                 Answer::Refused(why) => return Some(why),
                 Answer::Day(date, day, scenes) => {
                     self.asked.remove(&date);
@@ -555,6 +574,11 @@ impl App {
         let typed = std::mem::replace(&mut self.typed, Zeroizing::new(String::new()));
         // Pasted ones often come with a line break.
         let passphrase = Zeroizing::new(typed.trim().to_owned());
+        let mcp_start = self
+            .store
+            .mcp()
+            .is_ok_and(|m| m.autostart && m.exposure.is_some())
+            .then(|| (passphrase.clone(), self.archive.clone()));
         forget(ctx);
         self.refused = None;
         let started = Worker::start(
@@ -594,6 +618,7 @@ impl App {
                     notice: None,
                     options: false,
                     troubles: VecDeque::new(),
+                    mcp_start,
                 }));
             }
             Err(e) => self.refused = Some(format!("{e:#}")),

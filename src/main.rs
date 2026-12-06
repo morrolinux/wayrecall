@@ -5,6 +5,7 @@ mod capture;
 mod dedup;
 mod listening;
 mod lock;
+mod mcp;
 mod prompt;
 mod reading;
 mod redaction;
@@ -152,6 +153,12 @@ enum Command {
         #[command(subcommand)]
         action: storage::Action,
     },
+    /// For MCP clients: passes their messages to the server started with
+    /// `mcp serve`. Without a subcommand, this is what a client runs.
+    Mcp {
+        #[command(subcommand)]
+        action: Option<mcp::Action>,
+    },
     /// Passwords to hide wherever they are read, and what is hidden from MCP
     /// clients.
     Redact {
@@ -279,6 +286,7 @@ fn command() -> Result<()> {
         Command::Audio { state } => audio::switch(state == archive::OnOff::On),
         Command::Speech { action } => speech_model::run(&action),
         Command::Storage { action } => storage::run(&action, location),
+        Command::Mcp { action } => mcp::run(action.as_ref(), location),
         Command::Redact { action } => redaction::run(&action, location),
         Command::ChangePassphrase { unlock } => archive::change_passphrase(location, &unlock),
     }
@@ -864,7 +872,7 @@ fn capture_loop(
     }
     // Only now: while the dialog is open the default signal action is right.
     let stop = Stop::new()?;
-    let mut lock = lock::LockMonitor::new()?;
+    let mut lock = lock::LockMonitor::new("it will be captured even then")?;
     sink.started();
     let verbose = options.verbose || interval.is_zero();
     if !verbose {

@@ -137,7 +137,7 @@ impl Panel {
         });
         let (storage, trouble) = crate::storage::Storage::new(ctx, store.clone());
         problems.extend(trouble);
-        let (mcp, trouble) = crate::mcp::McpTab::new(store.clone());
+        let (mcp, trouble) = crate::mcp::McpTab::new(store.clone(), recorder(), archive.clone());
         problems.extend(trouble);
         let problem = (!problems.is_empty()).then(|| problems.join("; "));
         let recorder = recorder();

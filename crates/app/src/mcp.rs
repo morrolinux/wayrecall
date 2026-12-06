@@ -1,15 +1,112 @@
 //! What an MCP client may see: of which time, and with what hidden. As
 //! `wayrecall redact`; needs no passphrase, as passwords given are encrypted
-//! to the account's public key.
+//! to the account's public key. The server is `wayrecall mcp serve`, a
+//! program of its own: started here with the passphrase, it runs until
+//! stopped, also when this app is closed.
 
-use eframe::egui::{self, RichText, Ui};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText, Ui};
 use jiff::civil::Date;
 use wayrecall_core::known::MIN_CHARS;
-use wayrecall_core::mcp::{Exposure, Mcp, Redaction, BITS, MAX_HOURS, RANDOM_CHARS};
+use wayrecall_core::mcp::{Exposure, Mcp, Paths, Redaction, BITS, MAX_HOURS, RANDOM_CHARS};
 use wayrecall_core::store::Store;
 use zeroize::Zeroizing;
 
+use crate::settings::{later, take, Pending};
 use crate::times;
+
+/// How often whether the server answers is looked at again.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+
+/// Whether the server of this archive answers.
+pub fn running(store: &Store) -> bool {
+    let talk = || -> anyhow::Result<bool> {
+        let mut stream = UnixStream::connect(Paths::of(store)?.socket)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"ping\"}\n")?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line)?;
+        Ok(line.contains("\"result\""))
+    };
+    talk().unwrap_or(false)
+}
+
+/// Starts the server, unlocked with the passphrase, and waits until it
+/// answers or gives up. What it says goes to its log.
+pub fn start(
+    recorder: &Path,
+    archive: &Path,
+    store: &Store,
+    passphrase: &str,
+) -> Result<(), String> {
+    let paths = Paths::of(store).map_err(|e| format!("{e:#}"))?;
+    let dir = paths.log.parent().ok_or("no folder for the log")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("{e}"))?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&paths.log)
+        .map_err(|e| format!("{}: {e}", paths.log.display()))?;
+    let mut child = Command::new(recorder)
+        .arg("--archive")
+        .arg(archive)
+        .args(["mcp", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(log)
+        // Not stopped with this app, nor by a key in its terminal.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("{}: {e}", recorder.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let typed = Zeroizing::new(format!("{passphrase}\n"));
+        stdin
+            .write_all(typed.as_bytes())
+            .map_err(|e| format!("{e}"))?;
+    }
+    let started = Instant::now();
+    loop {
+        if running(store) {
+            // Its end is waited for aside, so that it leaves nothing behind.
+            std::thread::spawn(move || child.wait());
+            return Ok(());
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            let said = std::fs::read_to_string(&paths.log).unwrap_or_default();
+            let last = said
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("");
+            return Err(format!("the server stopped: {last}"));
+        }
+        if started.elapsed() > Duration::from_secs(90) {
+            std::thread::spawn(move || child.wait());
+            return Err("the server does not answer yet: see its log".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// What the server is doing, as last looked at.
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Unknown,
+    Answering,
+    Stopped,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
@@ -103,10 +200,23 @@ pub struct McpTab {
     password: Zeroizing<String>,
     forgetting: bool,
     said: Option<Result<String, String>>,
+    recorder: Option<PathBuf>,
+    archive: PathBuf,
+    state: State,
+    looking: Option<Pending<bool>>,
+    looked: Option<Instant>,
+    /// Starting or stopping the server, and then how it went.
+    doing: Option<Pending<Result<(), String>>>,
+    server_said: Option<Result<String, String>>,
+    passphrase: Zeroizing<String>,
 }
 
 impl McpTab {
-    pub fn new(store: Store) -> (Self, Option<String>) {
+    pub fn new(
+        store: Store,
+        recorder: Option<PathBuf>,
+        archive: PathBuf,
+    ) -> (Self, Option<String>) {
         let mut problems = Vec::new();
         let saved = store.mcp().unwrap_or_else(|e| {
             problems.push(format!("MCP: {e:#}"));
@@ -125,6 +235,14 @@ impl McpTab {
             password: Zeroizing::default(),
             forgetting: false,
             said: None,
+            recorder,
+            archive,
+            state: State::Unknown,
+            looking: None,
+            looked: None,
+            doing: None,
+            server_said: None,
+            passphrase: Zeroizing::default(),
         };
         (tab, (!problems.is_empty()).then(|| problems.join("; ")))
     }
@@ -186,15 +304,42 @@ impl McpTab {
             });
     }
 
+    /// Looks again whether the server answers, now and then.
+    fn look(&mut self, ctx: &egui::Context) {
+        if let Some(answers) = take(&self.looking) {
+            self.state = if answers {
+                State::Answering
+            } else {
+                State::Stopped
+            };
+            self.looking = None;
+            self.looked = Some(Instant::now());
+        }
+        if let Some(done) = take(&self.doing) {
+            self.doing = None;
+            self.server_said = Some(done.map(|()| "Done.".into()));
+            self.looked = None;
+        }
+        let due = self.looked.is_none_or(|t| t.elapsed() > LOOK_EVERY);
+        if due && self.looking.is_none() && self.doing.is_none() {
+            let store = self.store.clone();
+            self.looking = Some(later(ctx, move || running(&store)));
+        }
+        ctx.request_repaint_after(LOOK_EVERY);
+    }
+
     fn server(&mut self, ui: &mut Ui) {
+        self.look(ui.ctx());
         ui.label(RichText::new("Server").strong());
         ui.add_space(4.0);
         ui.weak(
-            "The MCP server is not part of this version yet: these settings are what it \
-             will follow. It does not start by itself unless asked, and never without a \
-             time chosen here.",
+            "It answers MCP clients on this PC only for the time chosen, without the \
+             secrets below, and nothing while the screen is locked. Started, it runs until \
+             stopped, also with this app closed. Only text is shown, never pictures.",
         );
         ui.add_space(8.0);
+        self.control(ui);
+        ui.add_space(10.0);
         let form = &mut self.form;
         egui::Grid::new("mcp-server")
             .num_columns(2)
@@ -253,18 +398,124 @@ impl McpTab {
                     }
                 });
                 ui.end_row();
-                ui.label("At login");
+                ui.label("By itself");
                 let chosen = matches!(form.exposure(), Ok(Some(_)));
                 if !chosen {
                     self.edited.autostart = false;
                 }
                 ui.add_enabled(
                     chosen,
-                    egui::Checkbox::new(&mut self.edited.autostart, "Start the MCP server"),
+                    egui::Checkbox::new(
+                        &mut self.edited.autostart,
+                        "Start the server when this app is unlocked",
+                    ),
                 )
                 .on_disabled_hover_text("Choose the time it may read first.");
                 ui.end_row();
             });
+        ui.add_space(10.0);
+        self.client(ui);
+    }
+
+    /// Whether it answers, and the buttons to start or stop it.
+    fn control(&mut self, ui: &mut Ui) {
+        let busy = self.doing.is_some();
+        ui.horizontal(|ui| {
+            let (text, color) = match self.state {
+                State::Unknown => ("Looking…", ui.visuals().weak_text_color()),
+                State::Answering => ("Answering", Color32::from_rgb(110, 200, 120)),
+                State::Stopped => ("Not running", ui.visuals().weak_text_color()),
+            };
+            ui.colored_label(color, text);
+            ui.add_space(12.0);
+            let Some(recorder) = self.recorder.clone() else {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    "wayrecall is not in ~/.local/bin nor in PATH",
+                );
+                return;
+            };
+            match self.state {
+                State::Answering => {
+                    if ui.add_enabled(!busy, egui::Button::new("Stop")).clicked() {
+                        let archive = self.archive.clone();
+                        let args = vec!["mcp".to_owned(), "stop".to_owned()];
+                        self.server_said = None;
+                        self.doing = Some(later(ui.ctx(), move || {
+                            crate::settings::wayrecall(&recorder, &archive, &args)
+                        }));
+                    }
+                }
+                State::Stopped => {
+                    let ready = self.saved.exposure.is_some() && !self.changed();
+                    ui.add_enabled(
+                        ready && !busy,
+                        egui::TextEdit::singleline(&mut *self.passphrase)
+                            .password(true)
+                            .hint_text("passphrase")
+                            .desired_width(220.0),
+                    );
+                    let start_clicked = ui
+                        .add_enabled(
+                            ready && !busy && !self.passphrase.trim().is_empty(),
+                            egui::Button::new("Start"),
+                        )
+                        .on_disabled_hover_text(if ready {
+                            "The passphrase unlocks the archive for the server."
+                        } else {
+                            "Choose the time it may read, and save, first."
+                        });
+                    if start_clicked.clicked() {
+                        let typed = std::mem::take(&mut self.passphrase);
+                        let passphrase = Zeroizing::new(typed.trim().to_owned());
+                        let (store, archive) = (self.store.clone(), self.archive.clone());
+                        self.server_said = None;
+                        self.doing = Some(later(ui.ctx(), move || {
+                            start(&recorder, &archive, &store, &passphrase)
+                        }));
+                    }
+                }
+                State::Unknown => {}
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        match &self.server_said {
+            Some(Ok(said)) => {
+                ui.weak(said);
+            }
+            Some(Err(e)) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            None => {}
+        }
+    }
+
+    /// What to give an MCP client: the command it runs.
+    fn client(&self, ui: &mut Ui) {
+        let command = self
+            .recorder
+            .as_ref()
+            .map_or("wayrecall".into(), |p| p.display().to_string());
+        let config = format!(
+            "\"wayrecall\": {{ \"command\": {}, \"args\": [\"mcp\"] }}",
+            serde_json::Value::String(command)
+        );
+        ui.horizontal(|ui| {
+            ui.label("For MCP clients");
+            if ui.small_button("Copy").clicked() {
+                ui.ctx().copy_text(config.clone());
+            }
+        });
+        // A long path is folded, not let to widen the window.
+        ui.add(egui::Label::new(RichText::new(&config).monospace()).wrap());
+        let log =
+            Paths::of(&self.store).map_or_else(|_| "?".into(), |p| p.log.display().to_string());
+        ui.weak(format!(
+            "Under \"mcpServers\" in the client's settings. It holds no key: it passes what \
+             the client asks to the server started here. Each call is written to {log}."
+        ));
     }
 
     fn redaction(&mut self, ui: &mut Ui) {

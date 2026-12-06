@@ -311,7 +311,7 @@ fn level(text: &str) -> Result<Level> {
 }
 
 /// Start and end of what the text means: a whole day, or an instant.
-fn parse_when(text: &str) -> Result<(Timestamp, Timestamp)> {
+pub(crate) fn parse_when(text: &str) -> Result<(Timestamp, Timestamp)> {
     let zone = TimeZone::system();
     // A date with a time would be taken as a date, without the time.
     let day = text.trim().len() <= "2026-12-01".len();
@@ -348,7 +348,7 @@ impl Period {
     }
 }
 
-fn local(unix_ms: u64) -> Result<jiff::Zoned> {
+pub(crate) fn local(unix_ms: u64) -> Result<jiff::Zoned> {
     Ok(Timestamp::from_millisecond(i64::try_from(unix_ms)?)?.to_zoned(TimeZone::system()))
 }
 
@@ -515,7 +515,7 @@ pub struct Search {
 }
 
 /// The words as typed: the shell took the quotes of "two words".
-fn query(words: &[String]) -> String {
+pub(crate) fn query(words: &[String]) -> String {
     words
         .iter()
         .map(|w| {

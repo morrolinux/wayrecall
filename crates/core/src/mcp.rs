@@ -120,7 +120,8 @@ impl Redaction {
 #[serde(deny_unknown_fields)]
 pub struct Mcp {
     v: u32,
-    /// Whether the server starts at login. It does not unless asked.
+    /// Whether the app starts the server when it is unlocked. It does not
+    /// unless asked.
     #[serde(default)]
     pub autostart: bool,
     /// Asked when the server is turned on: it does not start without it.
@@ -152,6 +153,32 @@ impl Mcp {
             "say which time the MCP server may show before it starts at login"
         );
         self.redaction.check()
+    }
+}
+
+/// Where the server of an archive answers, and its process number: one
+/// for each archive, in the user's runtime folder.
+pub struct Paths {
+    pub socket: std::path::PathBuf,
+    pub pid: std::path::PathBuf,
+    /// What it says while it runs: each tool called, without what it gave.
+    pub log: std::path::PathBuf,
+}
+
+impl Paths {
+    pub fn of(store: &crate::store::Store) -> Result<Self> {
+        use anyhow::Context;
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .context("XDG_RUNTIME_DIR is not set")?;
+        let dir = std::path::PathBuf::from(runtime).join("wayrecall");
+        let id = store.sealed_account()?.public.id().to_string();
+        let name = format!("mcp-{}", &id[..id.len().min(16)]);
+        Ok(Self {
+            socket: dir.join(format!("{name}.sock")),
+            pid: dir.join(format!("{name}.pid")),
+            log: dir.join(format!("{name}.log")),
+        })
     }
 }
 

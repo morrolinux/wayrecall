@@ -40,10 +40,17 @@ wayrecall change-passphrase
 
 Text is read on the PC, from every full picture stored, by a background thread at the lowest priority (`--no-ocr` turns it off). Passwords and messages on the screen are read too, and text is kept 90 days against 5 for pictures: use `wayrecall retention --text DAYS`. Reading adds about 160 MB of memory and is limited to 40% of one core on average; when a screen changes faster, some pictures are not read. The search index is encrypted and can be deleted at any time.
 
-What an MCP client may see is set in the app (Settings, MCP) or in `mcp.json` in the archive; **the MCP server itself is not there yet**. It will answer only for the time chosen there, and does not start at login unless asked. Secrets in the text are hidden from it, as `[password]`, `[token]`…: keys in known formats, values after a name (`password: x`), cards and IBANs by their check, this archive's own keys, long random strings, words unlike those usually read on this PC (learned from the search index), words near a label such as "Password" or "PIN", and passwords given to be recognised. **It is not perfect**: a password made of words, alone on screen and not given, goes through. Prefer a model that runs on this PC, and passwords made by a password manager.
+MCP clients (an LLM's app) can search what was seen and said, read the text of a screen at a moment, and read what was said, through four read-only tools: `search`, `screen_text`, `what_was_said`, `time_exposed`. Only text, never pictures. The server is started by the user, from the app (Settings, MCP: passphrase, Start) or with `wayrecall mcp serve`; it unlocks the archive, answers only for the time chosen (in the app, in `mcp.json`, or `--hours N` / `--from DAY --to DAY`), refuses while the screen is locked, and runs until stopped (`wayrecall mcp stop`). The client runs `wayrecall mcp`, which holds no key and passes its messages to the server over a socket only this user can open:
+
+```json
+"mcpServers": { "wayrecall": { "command": "/home/you/.local/bin/wayrecall", "args": ["mcp"] } }
+```
+
+It does not start by itself unless asked ("Start the server when this app is unlocked"), and never without a time chosen. Each call is written to `$XDG_RUNTIME_DIR/wayrecall/mcp-*.log`, without what it gave back. Secrets in the text are hidden from it, as `[password]`, `[token]`…: keys in known formats, values after a name (`password: x`), cards and IBANs by their check, this archive's own keys, long random strings, words unlike those usually read on this PC (learned from the search index), words near a label such as "Password" or "PIN", and passwords given to be recognised. **It is not perfect**: a password made of words, alone on screen and not given, goes through. Prefer a model that runs on this PC, and passwords made by a password manager.
 
 ```
 wayrecall search --redact WORDS         # as an MCP client would see it
+wayrecall mcp serve --hours 24          # answer MCP clients on the last day; mcp stop, mcp status
 wayrecall redact add [--stdin]          # a password to hide; no passphrase needed
 wayrecall redact import EXPORT.csv      # those of a password manager's export
 wayrecall redact stats                  # how much each way finds, to choose the thresholds
