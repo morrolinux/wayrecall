@@ -10,7 +10,7 @@ mod tools;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -20,7 +20,7 @@ use clap::Subcommand;
 use serde_json::Value;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use wayrecall_core::mcp::{Exposure, Paths};
+use wayrecall_core::mcp::{Exposure, Paths, Share, SHARE_MINUTES};
 use wayrecall_core::store::Store;
 
 use crate::archive::{Location, Unlock};
@@ -41,6 +41,13 @@ pub enum Action {
         /// To the end of this day, or this time.
         #[arg(long, requires = "from")]
         to: Option<String>,
+        /// Stop by itself after these minutes.
+        #[arg(long, value_name = "MINUTES")]
+        stop_after: Option<u32>,
+        /// Only the periods of a search shared from the app: a JSON line on
+        /// stdin, after the passphrase.
+        #[arg(long, hide = true, conflicts_with_all = ["hours", "from", "to"])]
+        share: bool,
     },
     /// Stop the server.
     Stop,
@@ -58,7 +65,25 @@ pub fn run(action: Option<&Action>, location: &Location) -> Result<()> {
             hours,
             from,
             to,
+            stop_after,
+            share,
         }) => {
+            if let Some(minutes) = stop_after {
+                ensure!(
+                    SHARE_MINUTES.contains(minutes),
+                    "stop after {} to {} minutes",
+                    SHARE_MINUTES.start(),
+                    SHARE_MINUTES.end()
+                );
+            }
+            let until_ms = match stop_after {
+                Some(m) => Some(crate::now_ms()? + u64::from(*m) * 60_000),
+                None => None,
+            };
+            if *share {
+                ensure!(until_ms.is_some(), "a share needs --stop-after");
+                return serve(store, &paths, unlock, Served::Share, until_ms);
+            }
             let exposure = match (hours, from, to) {
                 (Some(hours), _, _) => Exposure::Recent { hours: *hours },
                 (None, Some(from), Some(to)) => {
@@ -74,22 +99,43 @@ pub fn run(action: Option<&Action>, location: &Location) -> Result<()> {
                 )?,
             };
             exposure.check()?;
-            serve(store, &paths, unlock, exposure)
+            serve(store, &paths, unlock, Served::Time(exposure), until_ms)
         }
         Some(Action::Stop) => stop(&paths),
         Some(Action::Status) => {
             if answers(&paths) {
                 println!("answering on {}", paths.socket.display());
             } else {
-                println!("not running: `wayrecall mcp serve`, or Start in the app's settings");
+                println!("not running: `wayrecall mcp serve`, or Share via MCP in the app");
             }
-            match store.mcp()?.exposure {
-                Some(e) => println!("time chosen: {}", describe(e)),
-                None => println!("no time chosen"),
+            match shared(&paths) {
+                Some(share) => {
+                    println!("sharing {}", share.what);
+                    println!("sources: {}", share.sources.names().join(", "));
+                    if let Some(until) = share.until_ms {
+                        println!("until {}", stamp(until));
+                    }
+                }
+                None => match store.mcp()?.exposure {
+                    Some(e) => println!("time chosen: {}", describe(e)),
+                    None => println!("no time chosen"),
+                },
             }
             Ok(())
         }
     }
+}
+
+/// What is shared from the app, while its server runs.
+fn shared(paths: &Paths) -> Option<Share> {
+    let text = fs::read_to_string(&paths.share).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn stamp(unix_ms: u64) -> String {
+    crate::archive::local(unix_ms)
+        .map(|z| z.strftime("%F %T").to_string())
+        .unwrap_or_default()
 }
 
 pub fn describe(exposure: Exposure) -> String {
@@ -124,13 +170,48 @@ pub fn answers(paths: &Paths) -> bool {
 /// A request for the archive, and where its answer goes.
 type Job = (String, Value, mpsc::Sender<rpc::Answer>);
 
-fn serve(store: Store, paths: &Paths, unlock: &Unlock, exposure: Exposure) -> Result<()> {
+/// What is answered: a time, or what a search in the app found.
+enum Served {
+    Time(Exposure),
+    /// Read on stdin.
+    Share,
+}
+
+/// How often the end is looked for: a sleep does not count a suspended PC.
+const LOOK_FOR_END: Duration = Duration::from_secs(5);
+
+fn serve(
+    store: Store,
+    paths: &Paths,
+    unlock: &Unlock,
+    served: Served,
+    until_ms: Option<u64>,
+) -> Result<()> {
     ensure!(
         !answers(paths),
         "already running: `wayrecall mcp stop` first"
     );
     let account = unlock.account(&store)?;
-    let mut archive = tools::Archive::open(store, account, exposure)?;
+    let share = match served {
+        Served::Time(_) => None,
+        Served::Share => {
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+            let mut share: Share =
+                serde_json::from_str(&line).context("what to share, after the passphrase")?;
+            share.check()?;
+            share.until_ms = until_ms;
+            Some(share)
+        }
+    };
+    let exposure = match (&served, &share) {
+        (Served::Time(e), _) => *e,
+        (Served::Share, Some(s)) => s.exposure(),
+        (Served::Share, None) => bail!("nothing to share"),
+    };
+    let only = share.as_ref().map(|s| s.spans.clone());
+    let sources = share.as_ref().map(|s| s.sources);
+    let mut archive = tools::Archive::open(store, account, exposure, only, until_ms, sources)?;
     let dir = paths.socket.parent().context("no parent directory")?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -143,19 +224,51 @@ fn serve(store: Store, paths: &Paths, unlock: &Unlock, exposure: Exposure) -> Re
         .with_context(|| format!("listening on {}", paths.socket.display()))?;
     fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600))?;
     fs::write(&paths.pid, std::process::id().to_string())?;
-    let (socket, pid) = (paths.socket.clone(), paths.pid.clone());
+    // Left by another run: this one shares nothing unless it says so.
+    let _ = fs::remove_file(&paths.share);
+    if let Some(share) = &share {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&paths.share)?
+            .write_all(serde_json::to_string(share)?.as_bytes())?;
+    }
+    let files = [paths.socket.clone(), paths.pid.clone(), paths.share.clone()];
+    let leave = move |why: &str| {
+        for file in &files {
+            let _ = fs::remove_file(file);
+        }
+        eprintln!("{why}");
+        std::process::exit(0);
+    };
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    let on_signal = leave.clone();
     std::thread::spawn(move || {
         if signals.forever().next().is_some() {
-            let _ = fs::remove_file(&socket);
-            let _ = fs::remove_file(&pid);
-            eprintln!("stopped");
-            std::process::exit(0);
+            on_signal("stopped");
         }
     });
+    if let Some(until) = until_ms {
+        std::thread::spawn(move || loop {
+            if crate::now_ms().is_ok_and(|now| now >= until) {
+                leave("stopped: its time is over");
+            }
+            std::thread::sleep(LOOK_FOR_END);
+        });
+    }
+    let what = match &share {
+        Some(s) => format!(
+            "{} ({} periods; {})",
+            s.what,
+            s.spans.len(),
+            s.sources.names().join(", ")
+        ),
+        None => describe(archive.exposure()),
+    };
     eprintln!(
-        "answering MCP clients for {}, on {}. Clients run: wayrecall mcp",
-        describe(archive.exposure()),
+        "answering MCP clients for {what}{}, on {}. Clients run: wayrecall mcp",
+        until_ms.map_or(String::new(), |u| format!(", until {}", stamp(u))),
         paths.socket.display()
     );
 
@@ -240,7 +353,8 @@ fn stopped() -> Result<()> {
     let mut call = |_: &str, _: &Value| -> rpc::Answer {
         Err(
             "Wayrecall's MCP server is not running, so nothing can be read. The user can \
-             start it from the app (Settings, MCP) or with `wayrecall mcp serve`."
+             share a search from the app (Share via MCP, under the search) or run \
+             `wayrecall mcp serve`."
                 .into(),
         )
     };
@@ -258,6 +372,7 @@ fn stopped() -> Result<()> {
 fn stop(paths: &Paths) -> Result<()> {
     if !answers(paths) {
         let _ = fs::remove_file(&paths.pid);
+        let _ = fs::remove_file(&paths.share);
         bail!("not running");
     }
     let text = fs::read_to_string(&paths.pid)

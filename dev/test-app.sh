@@ -78,9 +78,11 @@ key Escape; sleep 1; ctrl f; ctrl a; key BackSpace; sleep 2; click 420 160 5; sh
 key space; sleep 2; shot 13-playing; kill -0 $p; check $? "playing without a sound card does no harm"
 key Escape; sleep 1; key Escape; sleep 1
 at 800 600; sleep 1; shot 15-all
-click 995 20; click 880 113; click 955 176 3; shot 15b-week; over 15-all 15b-week 0.05; check $? "a range without words: only those days"
+# Applied at once: Escape only closes the options.
+click 995 20; click 804 127; key Escape; sleep 2; shot 15b-week; over 15-all 15b-week 0.05; check $? "a range without words: only those days"
 part 15-all 15b-week 500 40 1100 66; check $? "and what they take, under the search"
-click 995 20; click 740 113; click 955 176 3; shot 15c-all; part 15-all 15c-all 500 40 1100 66; [ $? = 1 ]; check $? "any time again: all of them"
+click 995 20; click 835 101; key Escape; sleep 2; shot 15d-minutes; over 15b-week 15d-minutes 0.01; check $? "the last 30 minutes: nothing recorded then"
+click 995 20; click 740 101; key Escape; sleep 2; shot 15c-all; part 15-all 15c-all 500 40 1100 66; [ $? = 1 ]; check $? "any time again: all of them"
 sleep 65; at 500 500; sleep 1; shot 14-relocked; over 01-locked 14-relocked 0.02; [ $? = 1 ]; check $? "locked again after a minute without use"
 kill -0 $p; check $? "still running"
 grep -i -E 'panic|error' "$work/log" | head; ! grep -qi panic "$work/log"; check $? "no panic"

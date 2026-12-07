@@ -71,10 +71,13 @@ fn columns(width: f32) -> usize {
 }
 
 fn height(open: &Open, date: Date, columns: usize) -> f32 {
-    match open.days.get(&date) {
-        Some(day) if day.scenes.is_empty() => 0.0,
-        Some(day) => TITLE + day.scenes.len().div_ceil(columns) as f32 * (CARD.y + SPACE),
-        None => GUESS,
+    let Some(day) = open.days.get(&date) else {
+        return GUESS;
+    };
+    let shown = day.scenes.iter().filter(|s| open.search.keeps(s)).count();
+    match shown {
+        0 => 0.0,
+        n => TITLE + n.div_ceil(columns) as f32 * (CARD.y + SPACE),
     }
 }
 
@@ -90,6 +93,10 @@ fn timeline(open: &mut Open, ui: &mut Ui) -> Option<Chosen> {
     }
     let columns = columns(ui.available_width() - 16.0);
     let heights: Vec<f32> = dates.iter().map(|d| height(open, *d, columns)).collect();
+    if heights.iter().all(|h| *h == 0.0) {
+        ui.centered_and_justified(|ui| ui.weak("Nothing recorded in this time"));
+        return None;
+    }
     // The dates at the side are the scroll bar.
     let mut area = egui::ScrollArea::vertical()
         .auto_shrink(false)
@@ -126,7 +133,13 @@ fn timeline(open: &mut Open, ui: &mut Ui) -> Option<Chosen> {
                 );
                 continue;
             };
-            let (data, scenes) = (day.day.clone(), day.scenes.clone());
+            let data = day.day.clone();
+            let scenes: Vec<Scene> = day
+                .scenes
+                .iter()
+                .filter(|s| open.search.keeps(s))
+                .cloned()
+                .collect();
             if scenes.is_empty() {
                 continue;
             }

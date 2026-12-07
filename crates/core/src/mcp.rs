@@ -129,7 +129,17 @@ pub struct Mcp {
     pub exposure: Option<Exposure>,
     #[serde(default)]
     pub redaction: Redaction,
+    /// How long a search shared from the app is answered, in minutes.
+    #[serde(default = "share_minutes")]
+    pub share_minutes: u32,
 }
+
+fn share_minutes() -> u32 {
+    60
+}
+
+/// A day at most: a share is for a while, not a server left on.
+pub const SHARE_MINUTES: std::ops::RangeInclusive<u32> = 1..=24 * 60;
 
 impl Default for Mcp {
     fn default() -> Self {
@@ -138,6 +148,7 @@ impl Default for Mcp {
             autostart: false,
             exposure: None,
             redaction: Redaction::default(),
+            share_minutes: share_minutes(),
         }
     }
 }
@@ -152,7 +163,119 @@ impl Mcp {
             !self.autostart || self.exposure.is_some(),
             "say which time the MCP server may show before it starts at login"
         );
+        ensure!(
+            SHARE_MINUTES.contains(&self.share_minutes),
+            "a share lasts {} to {} minutes",
+            SHARE_MINUTES.start(),
+            SHARE_MINUTES.end()
+        );
         self.redaction.check()
+    }
+}
+
+/// Which sources a share lets be read: the text on the screens, and what
+/// was said into the microphone or heard from the system's audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sources {
+    pub screens: bool,
+    pub microphone: bool,
+    pub system_audio: bool,
+}
+
+/// The screens only: what is said is shared only when asked.
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            screens: true,
+            microphone: false,
+            system_audio: false,
+        }
+    }
+}
+
+impl Sources {
+    pub fn any(&self) -> bool {
+        self.screens || self.microphone || self.system_audio
+    }
+
+    /// Whether what came from this screen or track may be read.
+    pub fn allows(&self, source: &str) -> bool {
+        match source {
+            crate::speech::MICROPHONE => self.microphone,
+            crate::speech::SYSTEM_AUDIO => self.system_audio,
+            _ => self.screens,
+        }
+    }
+
+    pub fn names(&self) -> Vec<&'static str> {
+        [
+            (self.screens, "screens"),
+            (self.microphone, "microphone"),
+            (self.system_audio, "system audio"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect()
+    }
+}
+
+/// What the app shares from a search: only these periods, which are the
+/// scenes found or the time chosen, and what they are, said to the user.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Share {
+    /// From and to, in milliseconds since 1970; the end is not included.
+    pub spans: Vec<(u64, u64)>,
+    pub what: String,
+    /// Without it, the screens only.
+    #[serde(default)]
+    pub sources: Sources,
+    /// When the server stops by itself, written by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+}
+
+/// More periods than scenes in a year of days.
+pub const MAX_SPANS: usize = 100_000;
+
+impl Share {
+    /// Sorted, without empty periods, those that touch made one.
+    pub fn new(mut spans: Vec<(u64, u64)>, what: String) -> Self {
+        spans.retain(|(from, to)| from < to);
+        spans.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+        for (from, to) in spans {
+            match merged.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => merged.push((from, to)),
+            }
+        }
+        Self {
+            spans: merged,
+            what,
+            sources: Sources::default(),
+            until_ms: None,
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.spans.is_empty(), "nothing to share");
+        ensure!(self.sources.any(), "no source to share");
+        ensure!(self.spans.len() <= MAX_SPANS, "too many periods");
+        ensure!(
+            self.spans.iter().all(|(from, to)| from < to)
+                && self.spans.windows(2).all(|w| w[0].1 < w[1].0),
+            "periods out of order"
+        );
+        Ok(())
+    }
+
+    /// The time from the first period to the end of the last.
+    pub fn exposure(&self) -> Exposure {
+        let from_ms = self.spans.first().map_or(0, |s| s.0);
+        let to_ms = self.spans.last().map_or(0, |s| s.1);
+        Exposure::Between { from_ms, to_ms }
     }
 }
 
@@ -163,6 +286,8 @@ pub struct Paths {
     pub pid: std::path::PathBuf,
     /// What it says while it runs: each tool called, without what it gave.
     pub log: std::path::PathBuf,
+    /// What is shared, while a search shared from the app is answered.
+    pub share: std::path::PathBuf,
 }
 
 impl Paths {
@@ -178,6 +303,7 @@ impl Paths {
             socket: dir.join(format!("{name}.sock")),
             pid: dir.join(format!("{name}.pid")),
             log: dir.join(format!("{name}.log")),
+            share: dir.join(format!("{name}.share.json")),
         })
     }
 }
@@ -208,6 +334,47 @@ mod tests {
         let mut odd = Mcp::default();
         odd.redaction.unusual_bits = 30.0;
         assert!(odd.check().is_err());
+        assert_eq!(mcp.share_minutes, 60);
+        let long = Mcp {
+            share_minutes: 0,
+            ..Mcp::default()
+        };
+        assert!(long.check().is_err());
+    }
+
+    #[test]
+    fn shares() {
+        let share = Share::new(vec![(50, 60), (10, 20), (15, 30), (40, 40)], "x".into());
+        assert_eq!(share.spans, [(10, 30), (50, 60)]);
+        share.check().unwrap();
+        assert_eq!(
+            share.exposure(),
+            Exposure::Between {
+                from_ms: 10,
+                to_ms: 60
+            }
+        );
+        assert!(Share::new(vec![(5, 5)], String::new()).check().is_err());
+        let wrong = Share {
+            spans: vec![(10, 20), (15, 30)],
+            what: String::new(),
+            sources: Sources::default(),
+            until_ms: None,
+        };
+        assert!(wrong.check().is_err());
+        let mut none = share.clone();
+        none.sources.screens = false;
+        assert!(none.check().is_err());
+        let heard = Sources {
+            screens: false,
+            microphone: true,
+            system_audio: false,
+        };
+        assert!(heard.allows("microphone") && !heard.allows("system audio"));
+        assert!(!heard.allows("DP-1") && Sources::default().allows("DP-1"));
+        // Written by an older app: the screens only.
+        let old: Share = serde_json::from_str(r#"{"spans":[[1,2]],"what":"x"}"#).unwrap();
+        assert_eq!(old.sources, Sources::default());
     }
 
     #[test]

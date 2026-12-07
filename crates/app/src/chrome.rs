@@ -198,6 +198,24 @@ pub fn sliders(p: &Painter, r: Rect, c: Color32) {
     }
 }
 
+/// Three dots joined: one shared with two.
+pub fn share(p: &Painter, r: Rect, c: Color32) {
+    let (w, h) = (r.width(), r.height());
+    let from = pos2(r.left() + w * 0.2, r.center().y);
+    let to = [
+        pos2(r.right() - w * 0.2, r.top() + h * 0.18),
+        pos2(r.right() - w * 0.2, r.bottom() - h * 0.18),
+    ];
+    let stroke = Stroke::new(1.4, c);
+    for end in to {
+        p.line_segment([from, end], stroke);
+    }
+    let radius = w * 0.15;
+    for dot in [from, to[0], to[1]] {
+        p.circle_filled(dot, radius, c);
+    }
+}
+
 /// Draws an icon in a square.
 pub type Draw = fn(&Painter, Rect, Color32);
 

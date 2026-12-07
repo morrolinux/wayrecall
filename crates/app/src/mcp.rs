@@ -1,8 +1,9 @@
-//! What an MCP client may see: of which time, and with what hidden. As
-//! `wayrecall redact`; needs no passphrase, as passwords given are encrypted
-//! to the account's public key. The server is `wayrecall mcp serve`, a
-//! program of its own: started here with the passphrase, it runs until
-//! stopped, also when this app is closed.
+//! What an MCP client may see: with what hidden, and for how long a search
+//! is shared. As `wayrecall redact`; needs no passphrase, as passwords given
+//! are encrypted to the account's public key. The server is `wayrecall mcp
+//! serve`, a program of its own: started from the search with the
+//! passphrase, it runs until stopped or its time is over, also when this
+//! app is closed.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -13,9 +14,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Ui};
-use jiff::civil::Date;
 use wayrecall_core::known::{fold, MIN_CHARS};
-use wayrecall_core::mcp::{Exposure, Mcp, Paths, Redaction, BITS, MAX_HOURS, RANDOM_CHARS};
+use wayrecall_core::mcp::{Mcp, Paths, Redaction, Share, BITS, RANDOM_CHARS, SHARE_MINUTES};
 use wayrecall_core::store::Store;
 use zeroize::Zeroizing;
 
@@ -38,14 +38,25 @@ pub fn running(store: &Store) -> bool {
     talk().unwrap_or(false)
 }
 
-/// Starts the server, unlocked with the passphrase, and waits until it
-/// answers or gives up. What it says goes to its log.
-pub fn start(
+/// What is shared now, if the server answers for a search of this app.
+pub fn shared(store: &Store) -> Option<Share> {
+    let path = Paths::of(store).ok()?.share;
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// Starts the server for what a search found, unlocked with the passphrase,
+/// to stop by itself after `minutes`; waits until it answers or gives up.
+/// What it says goes to its log.
+pub fn share(
     recorder: &Path,
     archive: &Path,
     store: &Store,
     passphrase: &str,
+    minutes: u32,
+    share: &Share,
 ) -> Result<(), String> {
+    share.check().map_err(|e| format!("{e:#}"))?;
+    let what = serde_json::to_string(share).map_err(|e| format!("{e}"))?;
     let paths = Paths::of(store).map_err(|e| format!("{e:#}"))?;
     let dir = paths.log.parent().ok_or("no folder for the log")?;
     std::fs::DirBuilder::new()
@@ -62,7 +73,8 @@ pub fn start(
     let mut child = Command::new(recorder)
         .arg("--archive")
         .arg(archive)
-        .args(["mcp", "serve"])
+        .args(["mcp", "serve", "--share", "--stop-after"])
+        .arg(minutes.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(log)
@@ -71,7 +83,7 @@ pub fn start(
         .spawn()
         .map_err(|e| format!("{}: {e}", recorder.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
-        let typed = Zeroizing::new(format!("{passphrase}\n"));
+        let typed = Zeroizing::new(format!("{passphrase}\n{what}\n"));
         stdin
             .write_all(typed.as_bytes())
             .map_err(|e| format!("{e}"))?;
@@ -108,93 +120,10 @@ enum State {
     Stopped,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Choice {
-    Unset,
-    Recent,
-    Between,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Unit {
-    Hours,
-    Days,
-}
-
-/// The time as typed, until it is a valid one.
-struct Form {
-    choice: Choice,
-    count: u32,
-    unit: Unit,
-    from: String,
-    to: String,
-}
-
-impl Form {
-    fn of(exposure: Option<Exposure>) -> Self {
-        let today = times::today().to_string();
-        let mut form = Self {
-            choice: Choice::Unset,
-            count: 1,
-            unit: Unit::Days,
-            from: today.clone(),
-            to: today,
-        };
-        match exposure {
-            None => {}
-            Some(Exposure::Recent { hours }) => {
-                form.choice = Choice::Recent;
-                (form.count, form.unit) = match hours % 24 {
-                    0 => (hours / 24, Unit::Days),
-                    _ => (hours, Unit::Hours),
-                };
-            }
-            Some(Exposure::Between { from_ms, to_ms }) => {
-                form.choice = Choice::Between;
-                form.from = times::local(from_ms).date().to_string();
-                // The end is the start of the day after.
-                form.to = times::local(to_ms.saturating_sub(1)).date().to_string();
-            }
-        }
-        form
-    }
-
-    /// The time chosen, or why it is not one.
-    fn exposure(&self) -> Result<Option<Exposure>, String> {
-        match self.choice {
-            Choice::Unset => Ok(None),
-            Choice::Recent => {
-                let hours = match self.unit {
-                    Unit::Hours => self.count,
-                    Unit::Days => self.count.saturating_mul(24),
-                };
-                let exposure = Exposure::Recent { hours };
-                exposure.check().map_err(|e| format!("{e:#}"))?;
-                Ok(Some(exposure))
-            }
-            Choice::Between => {
-                let day = |text: &str| {
-                    text.trim()
-                        .parse::<Date>()
-                        .map_err(|_| format!("not a day: {text} (YYYY-MM-DD)"))
-                };
-                let (from, to) = (day(&self.from)?, day(&self.to)?);
-                let exposure = Exposure::Between {
-                    from_ms: times::bounds(from).0,
-                    to_ms: times::bounds(to).1,
-                };
-                exposure.check().map_err(|e| format!("{e:#}"))?;
-                Ok(Some(exposure))
-            }
-        }
-    }
-}
-
 pub struct McpTab {
     store: Store,
     saved: Mcp,
     edited: Mcp,
-    form: Form,
     /// Passwords given, as counted on disk.
     known: usize,
     password: Zeroizing<String>,
@@ -203,12 +132,13 @@ pub struct McpTab {
     recorder: Option<PathBuf>,
     archive: PathBuf,
     state: State,
-    looking: Option<Pending<bool>>,
+    looking: Option<Pending<(bool, Option<Share>)>>,
     looked: Option<Instant>,
     /// Starting or stopping the server, and then how it went.
     doing: Option<Pending<Result<(), String>>>,
     server_said: Option<Result<String, String>>,
-    passphrase: Zeroizing<String>,
+    /// What is shared, as the server wrote it.
+    sharing: Option<Share>,
 }
 
 impl McpTab {
@@ -228,7 +158,6 @@ impl McpTab {
         });
         let tab = Self {
             store,
-            form: Form::of(saved.exposure),
             edited: saved.clone(),
             saved,
             known,
@@ -242,26 +171,20 @@ impl McpTab {
             looked: None,
             doing: None,
             server_said: None,
-            passphrase: Zeroizing::default(),
+            sharing: None,
         };
         (tab, (!problems.is_empty()).then(|| problems.join("; ")))
     }
 
     pub fn changed(&self) -> bool {
-        let mut now = self.edited.clone();
-        now.exposure = self.form.exposure().unwrap_or(now.exposure);
-        now != self.saved
+        self.edited != self.saved
     }
 
     pub fn save(&mut self) -> Result<(), String> {
         if !self.changed() {
             return Ok(());
         }
-        let mut mcp = self.edited.clone();
-        mcp.exposure = self.form.exposure()?;
-        if mcp.exposure.is_none() {
-            mcp.autostart = false;
-        }
+        let mcp = self.edited.clone();
         self.store
             .set_mcp(&mcp)
             .map_err(|e| format!("MCP: {e:#}"))?;
@@ -306,12 +229,13 @@ impl McpTab {
 
     /// Looks again whether the server answers, now and then.
     fn look(&mut self, ctx: &egui::Context) {
-        if let Some(answers) = take(&self.looking) {
+        if let Some((answers, sharing)) = take(&self.looking) {
             self.state = if answers {
                 State::Answering
             } else {
                 State::Stopped
             };
+            self.sharing = sharing;
             self.looking = None;
             self.looked = Some(Instant::now());
         }
@@ -323,7 +247,10 @@ impl McpTab {
         let due = self.looked.is_none_or(|t| t.elapsed() > LOOK_EVERY);
         if due && self.looking.is_none() && self.doing.is_none() {
             let store = self.store.clone();
-            self.looking = Some(later(ctx, move || running(&store)));
+            self.looking = Some(later(ctx, move || {
+                let answers = running(&store);
+                (answers, answers.then(|| shared(&store)).flatten())
+            }));
         }
         ctx.request_repaint_after(LOOK_EVERY);
     }
@@ -333,84 +260,28 @@ impl McpTab {
         ui.label(RichText::new("Server").strong());
         ui.add_space(4.0);
         ui.weak(
-            "It answers MCP clients on this PC only for the time chosen, without the \
-             secrets below, and nothing while the screen is locked. Started, it runs until \
-             stopped, also with this app closed. Only text is shown, never pictures.",
+            "Started from the search, with Share via MCP: MCP clients on this PC read only \
+             what the search found, without the secrets below, and nothing while the \
+             screen is locked. It runs until stopped or until its time is over, also with \
+             this app closed. Only text is shown, never pictures.",
         );
         ui.add_space(8.0);
         self.control(ui);
         ui.add_space(10.0);
-        let form = &mut self.form;
         egui::Grid::new("mcp-server")
             .num_columns(2)
             .spacing([18.0, 10.0])
             .show(ui, |ui| {
-                ui.label("Time it may read");
-                ui.vertical(|ui| {
-                    ui.radio_value(
-                        &mut form.choice,
-                        Choice::Unset,
-                        "Not chosen: it does not start",
+                ui.label("A share ends after");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.edited.share_minutes)
+                            .range(SHARE_MINUTES)
+                            .speed(1.0)
+                            .suffix(" minutes"),
                     );
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut form.choice, Choice::Recent, "The last");
-                        let max = match form.unit {
-                            Unit::Hours => MAX_HOURS,
-                            Unit::Days => MAX_HOURS / 24,
-                        };
-                        ui.add_enabled(
-                            form.choice == Choice::Recent,
-                            egui::DragValue::new(&mut form.count).range(1..=max),
-                        );
-                        ui.add_enabled_ui(form.choice == Choice::Recent, |ui| {
-                            egui::ComboBox::from_id_salt("mcp-unit")
-                                .selected_text(match form.unit {
-                                    Unit::Hours => "hours",
-                                    Unit::Days => "days",
-                                })
-                                .width(70.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut form.unit, Unit::Hours, "hours");
-                                    ui.selectable_value(&mut form.unit, Unit::Days, "days");
-                                });
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut form.choice, Choice::Between, "From");
-                        let on = form.choice == Choice::Between;
-                        ui.add_enabled(
-                            on,
-                            egui::TextEdit::singleline(&mut form.from)
-                                .hint_text("YYYY-MM-DD")
-                                .desired_width(90.0),
-                        );
-                        ui.label("to");
-                        ui.add_enabled(
-                            on,
-                            egui::TextEdit::singleline(&mut form.to)
-                                .hint_text("YYYY-MM-DD")
-                                .desired_width(90.0),
-                        );
-                        ui.weak("both days included");
-                    });
-                    if let Err(e) = form.exposure() {
-                        ui.colored_label(ui.visuals().error_fg_color, e);
-                    }
+                    ui.weak(minutes(self.edited.share_minutes));
                 });
-                ui.end_row();
-                ui.label("By itself");
-                let chosen = matches!(form.exposure(), Ok(Some(_)));
-                if !chosen {
-                    self.edited.autostart = false;
-                }
-                ui.add_enabled(
-                    chosen,
-                    egui::Checkbox::new(
-                        &mut self.edited.autostart,
-                        "Start the server when this app is unlocked",
-                    ),
-                )
-                .on_disabled_hover_text("Choose the time it may read first.");
                 ui.end_row();
             });
         ui.add_space(10.0);
@@ -427,6 +298,12 @@ impl McpTab {
                 State::Stopped => ("Not running", ui.visuals().weak_text_color()),
             };
             ui.colored_label(color, text);
+            if let (State::Answering, Some(share)) = (self.state, &self.sharing) {
+                let until = share
+                    .until_ms
+                    .map_or(String::new(), |u| format!(" until {}", times::clock(u)));
+                ui.weak(format!("{}{until}", share.what));
+            }
             ui.add_space(12.0);
             let Some(recorder) = self.recorder.clone() else {
                 ui.colored_label(
@@ -447,33 +324,7 @@ impl McpTab {
                     }
                 }
                 State::Stopped => {
-                    let ready = self.saved.exposure.is_some() && !self.changed();
-                    ui.add_enabled(
-                        ready && !busy,
-                        egui::TextEdit::singleline(&mut *self.passphrase)
-                            .password(true)
-                            .hint_text("passphrase")
-                            .desired_width(220.0),
-                    );
-                    let start_clicked = ui
-                        .add_enabled(
-                            ready && !busy && !self.passphrase.trim().is_empty(),
-                            egui::Button::new("Start"),
-                        )
-                        .on_disabled_hover_text(if ready {
-                            "The passphrase unlocks the archive for the server."
-                        } else {
-                            "Choose the time it may read, and save, first."
-                        });
-                    if start_clicked.clicked() {
-                        let typed = std::mem::take(&mut self.passphrase);
-                        let passphrase = Zeroizing::new(typed.trim().to_owned());
-                        let (store, archive) = (self.store.clone(), self.archive.clone());
-                        self.server_said = None;
-                        self.doing = Some(later(ui.ctx(), move || {
-                            start(&recorder, &archive, &store, &passphrase)
-                        }));
-                    }
+                    ui.weak("Share a search to start it.");
                 }
                 State::Unknown => {}
             }
@@ -667,32 +518,23 @@ impl McpTab {
     }
 }
 
+/// A length of time, as read.
+pub fn minutes(n: u32) -> String {
+    match (n / 60, n % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn times_typed_and_back() {
-        let recent = Form::of(Some(Exposure::Recent { hours: 72 }));
-        assert!(recent.unit == Unit::Days && recent.count == 3);
-        assert_eq!(recent.exposure(), Ok(Some(Exposure::Recent { hours: 72 })));
-        let odd = Form::of(Some(Exposure::Recent { hours: 5 }));
-        assert!(odd.unit == Unit::Hours && odd.count == 5);
-
-        let mut between = Form::of(None);
-        assert_eq!(between.exposure(), Ok(None));
-        between.choice = Choice::Between;
-        between.from = "2026-12-01".into();
-        between.to = "2026-12-03".into();
-        let exposure = between.exposure().unwrap().unwrap();
-        let back = Form::of(Some(exposure));
-        assert_eq!(
-            (back.from.as_str(), back.to.as_str()),
-            ("2026-12-01", "2026-12-03")
-        );
-        between.to = "2026-11-30".into();
-        assert!(between.exposure().is_err());
-        between.to = "yesterday".into();
-        assert!(between.exposure().is_err());
+    fn lengths() {
+        assert_eq!(minutes(30), "30 min");
+        assert_eq!(minutes(60), "1 h");
+        assert_eq!(minutes(90), "1 h 30 min");
     }
 }

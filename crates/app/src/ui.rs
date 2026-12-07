@@ -117,8 +117,17 @@ pub(crate) fn key(found: &Found, size: Size) -> Key {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Range {
     All,
+    /// Up to now, moving with it a minute at a time.
+    Minutes(u64),
     Days(i64),
     Custom,
+}
+
+/// Which end of the period the calendar sets.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Edge {
+    From,
+    To,
 }
 
 pub struct SearchState {
@@ -190,6 +199,10 @@ impl SearchState {
     pub fn days(&self) -> Option<(Option<Date>, Option<Date>)> {
         let days = match self.range {
             Range::All => return None,
+            Range::Minutes(_) => (
+                Some(times::local(self.filter().from).date()),
+                Some(times::today()),
+            ),
             Range::Days(n) => {
                 let today = times::today();
                 (
@@ -209,6 +222,11 @@ impl SearchState {
         let start = |date: Date| times::bounds(date).0;
         let (from, to) = match self.range {
             Range::All => (0, 0),
+            Range::Minutes(n) => {
+                // Asked again once a minute, not at each frame.
+                let minute = times::now_ms() / 60_000;
+                (minute.saturating_sub(n) * 60_000, 0)
+            }
             Range::Days(n) => {
                 let first = times::today().checked_sub(jiff::Span::new().days(n - 1));
                 (first.map_or(0, start), 0)
@@ -222,6 +240,76 @@ impl SearchState {
             ),
         };
         Filter { from, to }
+    }
+
+    /// Whether a scene is in the time asked for: whole days need no check.
+    pub fn keeps(&self, scene: &Scene) -> bool {
+        match self.range {
+            Range::Minutes(_) => scene.end > self.filter().from,
+            _ => true,
+        }
+    }
+
+    /// Whether words are searched for: else, only the time narrows.
+    fn has_words(&self) -> bool {
+        self.words.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+    }
+
+    /// What MCP clients would read of what the search shows now: the scenes
+    /// found, or else the time asked for.
+    pub fn share(&self) -> Result<wayrecall_core::mcp::Share, String> {
+        let now = times::now_ms();
+        let filter = self.filter();
+        let (from, to) = match filter.to {
+            0 => (filter.from, now),
+            to => (filter.from, to.min(now)),
+        };
+        // The end is not included: up to the minute before it.
+        let when = format!("{} – {}", moment(from), moment(to.saturating_sub(1)));
+        let (spans, what) = if self.has_words() {
+            let found = match &self.results {
+                _ if self.waiting => return Err("Still searching…".into()),
+                Some(Ok(found)) if !found.is_empty() => found,
+                Some(Ok(_)) => return Err("Nothing found: nothing to share.".into()),
+                Some(Err(why)) => return Err(why.clone()),
+                None => return Err("Still searching…".into()),
+            };
+            let spans: Vec<(u64, u64)> = found
+                .iter()
+                .map(|(_, hit)| (hit.scene.start.max(from), hit.scene.end.min(to)))
+                .collect();
+            let words: String = self.words.trim().chars().take(60).collect();
+            let scenes = match found.len() {
+                1 => "1 scene".to_owned(),
+                n => format!("{n} scenes"),
+            };
+            let when = match self.range {
+                Range::All => String::new(),
+                _ => format!(", {when}"),
+            };
+            (spans, format!("{scenes} with “{words}”{when}"))
+        } else {
+            if self.days().is_none() {
+                return Err("Search for words, or choose when, first: all that \
+                            was recorded is not shared."
+                    .into());
+            }
+            (vec![(from, to)], format!("all that was recorded {when}"))
+        };
+        let share = wayrecall_core::mcp::Share::new(spans, what);
+        share
+            .check()
+            .map_err(|_| "Nothing recorded in this time: nothing to share.".to_owned())?;
+        Ok(share)
+    }
+}
+
+/// A moment, as the cards show it: the day, unless today.
+fn moment(unix_ms: u64) -> String {
+    let at = times::local(unix_ms);
+    match at.date() == times::today() {
+        true => at.strftime("%H:%M").to_string(),
+        false => at.strftime("%-d %b %Y %H:%M").to_string(),
     }
 }
 
@@ -257,9 +345,10 @@ pub struct Open {
     notice: Option<(String, Instant)>,
     /// The options of the search are open.
     options: bool,
+    /// The calendar of the options: which day it sets, and the month shown.
+    calendar: Option<(Edge, Date)>,
     troubles: VecDeque<String>,
-    /// To start the MCP server once unlocked, if asked for in the settings.
-    mcp_start: Option<(Zeroizing<String>, std::path::PathBuf)>,
+    sharing: crate::share::Sharing,
 }
 
 impl Open {
@@ -362,24 +451,7 @@ impl Open {
     fn take(&mut self, ctx: &egui::Context) -> Option<String> {
         for answer in self.worker.answers() {
             match answer {
-                Answer::Unlocked(dates) => {
-                    self.dates = dates;
-                    if let Some((passphrase, archive)) = self.mcp_start.take() {
-                        let store = self.store.clone();
-                        std::thread::spawn(move || {
-                            let Some(recorder) = crate::settings::recorder() else {
-                                return;
-                            };
-                            if !crate::mcp::running(&store) {
-                                if let Err(e) =
-                                    crate::mcp::start(&recorder, &archive, &store, &passphrase)
-                                {
-                                    eprintln!("MCP server: {e}");
-                                }
-                            }
-                        });
-                    }
-                }
+                Answer::Unlocked(dates) => self.dates = dates,
                 Answer::Refused(why) => return Some(why),
                 Answer::Day(date, day, scenes) => {
                     self.asked.remove(&date);
@@ -503,7 +575,7 @@ impl App {
         archive: std::path::PathBuf,
         lock_after: Duration,
     ) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        cc.egui_ctx.set_visuals(visuals());
         let resuming = {
             let archive = archive.clone();
             Some(later(&cc.egui_ctx, move || {
@@ -574,11 +646,6 @@ impl App {
         let typed = std::mem::replace(&mut self.typed, Zeroizing::new(String::new()));
         // Pasted ones often come with a line break.
         let passphrase = Zeroizing::new(typed.trim().to_owned());
-        let mcp_start = self
-            .store
-            .mcp()
-            .is_ok_and(|m| m.autostart && m.exposure.is_some())
-            .then(|| (passphrase.clone(), self.archive.clone()));
         forget(ctx);
         self.refused = None;
         let started = Worker::start(
@@ -617,8 +684,9 @@ impl App {
                     measured: None,
                     notice: None,
                     options: false,
+                    calendar: None,
                     troubles: VecDeque::new(),
-                    mcp_start,
+                    sharing: Default::default(),
                 }));
             }
             Err(e) => self.refused = Some(format!("{e:#}")),
@@ -688,7 +756,15 @@ impl App {
 /// Text fields remember what was typed, to undo it.
 fn forget(ctx: &egui::Context) {
     ctx.memory_mut(|m| *m = egui::Memory::default());
-    ctx.set_visuals(egui::Visuals::dark());
+    ctx.set_visuals(visuals());
+}
+
+/// Dark, with a hand over what can be clicked.
+fn visuals() -> egui::Visuals {
+    egui::Visuals {
+        interact_cursor: Some(egui::CursorIcon::PointingHand),
+        ..egui::Visuals::dark()
+    }
 }
 
 impl eframe::App for App {
@@ -816,7 +892,7 @@ impl App {
                 ui.ctx().request_repaint_after(LEFT - when.elapsed());
             }
         };
-        let pressed = bar(open, ui, settings, transfer);
+        let pressed = bar(open, ui, settings, &self.archive, transfer);
         if pressed.lock {
             self.lock(&ctx);
             return;
@@ -848,6 +924,7 @@ fn bar(
     open: &mut Open,
     ui: &mut Ui,
     settings: bool,
+    archive: &std::path::Path,
     transfer: impl FnOnce(&mut Ui, f32),
 ) -> Pressed {
     let mut lock = false;
@@ -901,6 +978,18 @@ fn bar(
         let toggle = search_field(open, &mut middle, field);
         if open.view.is_none() {
             options(open, ui, field, toggle.as_ref());
+            let place = Rect::from_min_size(
+                field.right_top() + egui::vec2(10.0, 0.0),
+                egui::vec2(80.0, field.height()),
+            );
+            let (store, archive) = (open.store.clone(), archive.to_owned());
+            let search = &open.search;
+            let indexing = open.indexing;
+            open.sharing
+                .show(ui, place, field, &store, &archive, || match indexing {
+                    true => Err("Still indexing: share once it is done.".into()),
+                    false => search.share(),
+                });
         }
 
         let field_width = field.width();
@@ -980,6 +1069,10 @@ fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) -> Option<egui::Respon
         let clear = ui
             .put(cross, egui::Button::new("🗙").frame(false))
             .on_hover_text("Clear");
+        // Over the field, which would show where text goes.
+        if ui.rect_contains_pointer(cross) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         if clear.clicked() {
             words.clear();
             find.request_focus();
@@ -1004,6 +1097,9 @@ fn search_field(open: &mut Open, ui: &mut Ui, rect: Rect) -> Option<egui::Respon
         } else {
             ui.visuals().widgets.style(&response).fg_stroke.color
         };
+        if ui.rect_contains_pointer(place) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         let square = Rect::from_center_size(place.center(), egui::vec2(13.0, 12.0));
         crate::chrome::sliders(ui.painter(), square, ink);
         if response.clicked() {
@@ -1032,6 +1128,8 @@ pub fn close(open: &mut Open) {
 fn range_name(range: Range) -> &'static str {
     match range {
         Range::All => "Any time",
+        Range::Minutes(60) => "Last hour",
+        Range::Minutes(_) => "Last 30 minutes",
         Range::Days(1) => "Today",
         Range::Days(7) => "Last 7 days",
         Range::Days(_) => "Last 30 days",
@@ -1039,9 +1137,14 @@ fn range_name(range: Range) -> &'static str {
     }
 }
 
-/// Under the field: what else the search can be told, as a form.
+/// Width of the names of the options.
+const LABEL: f32 = 100.0;
+
+/// Under the field: what else the search can be told, as a form. Each
+/// change is searched for at once.
 fn options(open: &mut Open, ui: &Ui, field: Rect, toggle: Option<&egui::Response>) {
     if !open.options {
+        open.calendar = None;
         return;
     }
     let mut done = false;
@@ -1052,70 +1155,126 @@ fn options(open: &mut Open, ui: &Ui, field: Rect, toggle: Option<&egui::Response
             egui::Frame::popup(ui.style())
                 .inner_margin(16.0)
                 .show(ui, |ui| {
-                    ui.set_width(field.width() - 32.0);
+                    ui.set_width((field.width() - 32.0).max(300.0));
+                    // Rows rather than a grid: a row that appears would
+                    // be laid over the one before until the next frame.
+                    let label = |ui: &mut Ui, text: &str| {
+                        let name = ui.add(egui::Label::new(text).selectable(false));
+                        let gap = ui.spacing().item_spacing.x;
+                        ui.add_space((LABEL - name.rect.width() - gap).max(0.0));
+                    };
                     let search = &mut open.search;
-                    egui::Grid::new("search options grid")
-                        .num_columns(2)
-                        .spacing([18.0, 14.0])
-                        .show(ui, |ui| {
-                            ui.label("Has the words");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut search.words)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.end_row();
-                            ui.label("When");
-                            ui.horizontal_wrapped(|ui| {
-                                for range in [
-                                    Range::All,
-                                    Range::Days(1),
-                                    Range::Days(7),
-                                    Range::Days(30),
-                                    Range::Custom,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut search.range,
-                                        range,
-                                        range_name(range),
-                                    );
-                                }
-                            });
-                            ui.end_row();
-                            if search.range == Range::Custom {
-                                for (label, text, hint) in [
-                                    ("From", &mut search.from, "2026-12-01"),
-                                    ("To", &mut search.to, "2026-12-31"),
-                                ] {
-                                    ui.label(label);
-                                    let wrong = !text.trim().is_empty()
-                                        && text.trim().parse::<Date>().is_err();
-                                    let mut edit = egui::TextEdit::singleline(text)
-                                        .hint_text(hint)
-                                        .desired_width(110.0);
-                                    if wrong {
-                                        edit = edit.text_color(Color32::LIGHT_RED);
+                    let calendar = &mut open.calendar;
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        label(ui, "Has the words");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut search.words)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal_top(|ui| {
+                        label(ui, "When");
+                        ui.vertical(|ui| {
+                            for ranges in [
+                                &[Range::All, Range::Minutes(30), Range::Minutes(60)][..],
+                                &[Range::Days(1), Range::Days(7), Range::Days(30)],
+                                &[Range::Custom],
+                            ] {
+                                ui.horizontal(|ui| {
+                                    for range in ranges {
+                                        ui.selectable_value(
+                                            &mut search.range,
+                                            *range,
+                                            range_name(*range),
+                                        );
                                     }
-                                    ui.add(edit).on_hover_text("Year-month-day");
-                                    ui.end_row();
-                                }
+                                });
                             }
                         });
+                    });
+                    if search.range != Range::Custom {
+                        *calendar = None;
+                    } else {
+                        ui.add_space(8.0);
+                        for (edge, label_text, hint) in [
+                            (Edge::From, "From", "2026-12-01"),
+                            (Edge::To, "To", "2026-12-31"),
+                        ] {
+                            let text = match edge {
+                                Edge::From => &mut search.from,
+                                Edge::To => &mut search.to,
+                            };
+                            let typed = text.trim().parse::<Date>().ok();
+                            let wrong = !text.trim().is_empty() && typed.is_none();
+                            let mut edit = egui::TextEdit::singleline(text)
+                                .hint_text(hint)
+                                .desired_width(110.0);
+                            if wrong {
+                                edit = edit.text_color(Color32::LIGHT_RED);
+                            }
+                            ui.horizontal(|ui| {
+                                label(ui, label_text);
+                                let place = ui.add(edit).on_hover_text("Year-month-day");
+                                let on = calendar.is_some_and(|(e, _)| e == edge);
+                                let pick = ui
+                                    .add(egui::Button::selectable(on, "📅"))
+                                    .on_hover_text("Pick the day");
+                                // Clicked into, or its button: the month of
+                                // the day typed, or this one.
+                                if place.gained_focus() || (pick.clicked() && !on) {
+                                    let month = typed.unwrap_or_else(times::today);
+                                    *calendar = Some((edge, month));
+                                } else if pick.clicked() {
+                                    *calendar = None;
+                                }
+                            });
+                        }
+                    }
+                    if let Some((edge, month)) = &mut open.calendar {
+                        let edge = *edge;
+                        ui.add_space(10.0);
+                        let text = match edge {
+                            Edge::From => &mut search.from,
+                            Edge::To => &mut search.to,
+                        };
+                        let chosen = text.trim().parse::<Date>().ok();
+                        // Under the fields, not under their names.
+                        let picked = ui
+                            .horizontal(|ui| {
+                                ui.add_space(LABEL);
+                                ui.vertical(|ui| crate::calendar::month(ui, month, chosen))
+                                    .inner
+                            })
+                            .inner;
+                        if let Some(day) = picked {
+                            *text = day.to_string();
+                            // From the start, on to its end.
+                            open.calendar = match edge {
+                                Edge::From => {
+                                    let to = search.to.trim().parse().unwrap_or(day);
+                                    Some((Edge::To, to))
+                                }
+                                Edge::To => None,
+                            };
+                        }
+                    }
                     ui.add_space(10.0);
-                    let row = egui::vec2(ui.available_width(), 30.0);
+                    let row = egui::vec2(ui.available_width(), 26.0);
                     let right = egui::Layout::right_to_left(egui::Align::Center);
                     ui.allocate_ui_with_layout(row, right, |ui| {
-                        let search =
-                            egui::Button::new(RichText::new("Search").color(Color32::BLACK))
-                                .fill(ACCENT)
-                                .min_size(egui::vec2(80.0, 28.0));
-                        done |= ui.add(search).clicked();
+                        if ui.button("Close").clicked() {
+                            done = true;
+                        }
                         if ui.button("Reset").clicked() {
-                            let words = std::mem::take(&mut open.search.words);
                             open.search.range = Range::All;
                             open.search.from.clear();
                             open.search.to.clear();
-                            open.search.words = words;
+                            open.calendar = None;
                         }
+                        // What it would share opens in place of the options.
+                        done |= open.sharing.button(ui, &open.store);
                     });
                 });
         });
@@ -1126,6 +1285,7 @@ fn options(open: &mut Open, ui: &Ui, field: Rect, toggle: Option<&egui::Response
     let keys = ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter));
     if done || clicked_away || keys {
         open.options = false;
+        open.calendar = None;
     }
 }
 

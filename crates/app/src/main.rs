@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod bench;
+mod calendar;
 mod chrome;
 mod composite;
 mod estimate;
@@ -13,6 +14,7 @@ mod prefs;
 mod save;
 mod scene;
 mod settings;
+mod share;
 mod storage;
 mod times;
 mod transfer;

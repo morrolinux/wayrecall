@@ -51,3 +51,7 @@ pub fn dates(utc_day: &str) -> Vec<Date> {
     dates.dedup();
     dates
 }
+
+pub fn now_ms() -> u64 {
+    Timestamp::now().as_millisecond().max(0) as u64
+}

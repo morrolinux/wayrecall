@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::{check_version, VERSION};
 
 pub const MEDIA: &str = "application/x-wayrecall-speech";
+/// The tracks, by the name the recorder gives them.
+pub const MICROPHONE: &str = "microphone";
+pub const SYSTEM_AUDIO: &str = "system audio";
 const MAX_PLAIN: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

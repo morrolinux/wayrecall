@@ -51,8 +51,8 @@ impl Source {
     /// As stored in the archive.
     pub fn name(self) -> &'static str {
         match self {
-            Self::Mic => "microphone",
-            Self::System => "system audio",
+            Self::Mic => wayrecall_core::speech::MICROPHONE,
+            Self::System => wayrecall_core::speech::SYSTEM_AUDIO,
         }
     }
 
