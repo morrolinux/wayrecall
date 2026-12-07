@@ -297,6 +297,7 @@ fn card(
         at,
         rest,
         moving: progress.is_some(),
+        exact: hit.is_some(),
     };
     match on_screen {
         // Where the words are.
@@ -428,6 +429,9 @@ struct Moment {
     rest: u64,
     /// With the pointer on it.
     moving: bool,
+    /// Where something was found: the picture must show it, even if that is
+    /// slower (issue #4).
+    exact: bool,
 }
 
 /// One screen of a card: its picture, or else its text.
@@ -446,7 +450,11 @@ fn screen(
     // At rest, the quickest there is; moving, every moment.
     let reduced = size == Size::Tiny || !at.moving;
     let want = if at.moving { Want::Scrub } else { Want::Rest };
-    let Some(shot) = card_shot(day, scene, name, at.at, reduced) else {
+    let pick = |when, reduced| match at.exact {
+        true => found_shot(day, scene, name, when, reduced),
+        false => card_shot(day, scene, name, when, reduced),
+    };
+    let Some(shot) = pick(at.at, reduced) else {
         let since = scene.start.saturating_sub(SINCE);
         if let Some(page) = day.page_at(name, at.at, since) {
             crate::scene::skeleton(painter, rect, page, None, &[]);
@@ -458,7 +466,7 @@ fn screen(
         .get(&open.worker, shot, size, want)
         .or_else(|| {
             // While it comes, the one at rest.
-            let resting = card_shot(day, scene, name, at.rest, true)?;
+            let resting = pick(at.rest, true)?;
             open.pictures.ready(resting, size)
         });
     if let Some(texture) = texture {
@@ -517,6 +525,35 @@ pub fn card_shot<'a>(
         near.min_by_key(|s| s.unix_ms.abs_diff(shot.unix_ms))
             .unwrap_or(shot),
     )
+}
+
+/// The picture of a screen on a card of something found: as `card_shot`,
+/// but a reduced one only if it shows the same as the full one, since the
+/// closest may be from before the words appeared or after they went (issue
+/// #4).
+fn found_shot<'a>(
+    day: &'a Day,
+    scene: &Scene,
+    name: &str,
+    at: u64,
+    reduced: bool,
+) -> Option<&'a Shot> {
+    let shot = crate::scene::shot(day, scene, name, at)?;
+    if !reduced || !shot.full {
+        return Some(shot);
+    }
+    Some(same_reduced(day, shot).unwrap_or(shot))
+}
+
+/// The reduced picture showing what a full one shows: taken from its moment
+/// on, before the screen changed again. Reduced pictures are stored less
+/// often than full ones.
+fn same_reduced<'a>(day: &'a Day, shot: &Shot) -> Option<&'a Shot> {
+    day.shots_in(shot.unix_ms, shot.unix_ms + NEAR)
+        .iter()
+        .filter(|s| s.screen == shot.screen)
+        .take_while(|s| !s.full || s.unix_ms == shot.unix_ms)
+        .find(|s| !s.full)
 }
 
 /// Where a card stops when the pointer is not on it.
