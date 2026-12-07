@@ -2,12 +2,12 @@
 
 use std::fs;
 
-use wayrecall_core::known::normalize;
+use wayrecall_core::known::fold;
 use wayrecall_core::mcp::{Exposure, Mcp};
 use wayrecall_core::store::{NewStore, Store};
 
 fn chars(text: &str) -> Vec<char> {
-    text.chars().map(normalize).collect()
+    fold(text)
 }
 
 #[test]
@@ -41,7 +41,12 @@ fn given_without_passphrase_read_with_it() {
     // As OCR may read it.
     assert!(known.contains(&chars("364whOd5")));
     assert!(known.contains(&chars("JuVentus2O19!")));
-    assert!(!known.contains(&chars("364wh0d6")));
+    assert!(known.contains(&chars("jUVENTUS 2019!")));
+    // One character read wrong, from 8: 364wh0d5 has 8.
+    assert!(known.contains(&chars("364wh0d6")));
+    assert!(known.contains(&chars("Juventus2019?")));
+    assert!(!known.contains(&chars("Juventus2018?")));
+    assert!(!known.contains(&chars("364wh1d6")));
 
     assert_eq!(store.remove_known(&account, "364wh0d5").unwrap(), 1);
     assert_eq!(store.known_count().unwrap(), 1);

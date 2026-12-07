@@ -286,7 +286,8 @@ static WORDISH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("[A-Z][a-z]{3,}|[a-z]{4,}|[A-Z]{5,}").expect("pattern"));
 
 /// Random strings change between capitals, small letters and digits at
-/// most characters; words and hashes in hex hardly do. camelCase names
+/// most characters, or between capitals and small letters when made of
+/// letters only; words and hashes in hex hardly do. camelCase names
 /// change often too, but are mostly words: random strings are not.
 fn random_looking(s: &str, min: usize) -> bool {
     if s.len() < min {
@@ -305,16 +306,39 @@ fn random_looking(s: &str, min: usize) -> bool {
     };
     let classes: Vec<u8> = s.chars().map(class).collect();
     let has = |k| classes.contains(&k);
-    if !(has(0) && has(1) && has(2)) {
+    if !(has(0) && has(1)) {
         return false;
     }
+    // Capitals and small letters alone, at random, change at half the
+    // characters: less often than with digits too, so the bar is lower.
+    let percent = if has(2) { 40 } else { 30 };
     let changes = classes.windows(2).filter(|w| w[0] != w[1]).count();
-    changes * 100 >= (classes.len() - 1) * 40 && !wordy(s)
+    let words = wordy(s) || (!has(2) && spoken(s));
+    changes * 100 >= (classes.len() - 1) * percent && !words
 }
 
 pub(crate) fn wordy(s: &str) -> bool {
     WORDISH.find_iter(s).map(|m| m.len()).sum::<usize>() * 2 >= s.len()
 }
+
+/// Whether letters alone look like names joined: cut where a capital
+/// starts a word, each piece of a name has a vowel, but acronyms. Letters
+/// drawn at random give pieces without one at least as often as with.
+fn spoken(s: &str) -> bool {
+    let vowel = |c: char| "aeiouyAEIOUY".contains(c);
+    let (mut pieces, mut silent) = (0, 0);
+    for m in PIECE.find_iter(s) {
+        pieces += 1;
+        if !m.as_str().chars().any(vowel) {
+            silent += 1;
+        }
+    }
+    silent * 5 < pieces * 2
+}
+
+/// Pieces of names: Word, word, ACRONYM before a Word.
+static PIECE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("[A-Z]?[a-z]+|[A-Z]+").expect("pattern"));
 
 /// Names join their words with `_` or `-`: TPM2_CC_PolicyAuthValue. A key
 /// rarely holds them, and then in long pieces.

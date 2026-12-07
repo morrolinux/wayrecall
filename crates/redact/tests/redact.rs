@@ -137,6 +137,8 @@ fn random_strings() {
         redact("key x7Kp2QmZ9vR4tL8wN3bY6cJ1 here"),
         "key [secret] here"
     );
+    // Capitals and small letters alone, as a password generator makes them.
+    assert_eq!(redact("pass yQfRbTkWmZcXdHvGpLsNjAqE"), "pass [secret]");
     // Base64 with a slash in the middle.
     assert_eq!(redact("k9Xq2Lm7/Rv4Tz8Wn3Bc6Yj1Pd5Hs0Fa="), "[secret]");
     for harmless in [
@@ -151,6 +153,9 @@ fn random_strings() {
         "keys.openpgp.org/search?q=34FF9526CFEF0E97A340E2E40FDE7BE0E88F5E48",
         "Dav1dPixelLayout_DAV1D_PIXEL_LAYOUT_I420",
         "EbAv1PictureType_EB_AV1_KEY_PICTURE",
+        "RestartPreventExitStatus",
+        "LLVMAtomicRMWBinOpUSubCond",
+        "XkbControlsChangesPtr",
     ] {
         assert!(
             find(harmless).is_empty(),
@@ -190,7 +195,14 @@ mod trained {
 
     /// Text as on a screen: prose, docs and code, in two languages.
     fn model() -> Model {
-        let corpus = [
+        let corpus = model_text();
+        let model = Model::train(corpus.iter().flat_map(|t| t.lines()));
+        assert!(model.ready(), "{} words", model.words());
+        model
+    }
+
+    fn model_text() -> [&'static str; 9] {
+        [
             include_str!("../../../DESIGN.md"),
             include_str!("../../core/src/manifest.rs"),
             include_str!("../../../README.md"),
@@ -200,10 +212,7 @@ mod trained {
             include_str!("../../index/src/lib.rs"),
             include_str!("../../../src/main.rs"),
             include_str!("../../../src/archive.rs"),
-        ];
-        let model = Model::train(corpus.iter().flat_map(|t| t.lines()));
-        assert!(model.ready(), "{} words", model.words());
-        model
+        ]
     }
 
     fn kinds(r: &Redactor, text: &str) -> Vec<(Kind, String)> {
@@ -235,6 +244,28 @@ mod trained {
         })
         .with_model(model());
         assert_eq!(kinds(&off, "then 364wh0d5 and"), []);
+        // Read before, even several times and a little differently: still
+        // unlike the rest.
+        let password = "yQfRbTkWmZcX";
+        let corpus = model_text();
+        let seen = [
+            password,
+            "yQfRBTkWmZcX",
+            "YQfRbTkWmZcx",
+            "yQfRbT kWmZcX",
+            "yQfRbTkW",
+            // Each time with a different mistake.
+            "yQfRbTkWrnZcX",
+            "yQhRbTkWmZcX",
+            "yQfRbTkWmZeX",
+        ];
+        let r = Redactor::new(Redaction::default()).with_model(Model::train(
+            corpus.iter().flat_map(|t| t.lines()).chain(seen),
+        ));
+        assert_eq!(
+            kinds(&r, &format!("then {password} and")),
+            [(Kind::Unusual, password.to_owned())]
+        );
         let small = Redactor::default().with_model(Model::train(["just a few words here"]));
         assert_eq!(kinds(&small, "then 364wh0d5 and"), []);
     }
@@ -391,7 +422,8 @@ mod given {
         store.add_known(&sealed.public, "Juventus2019!").unwrap();
         let known = store.known(&sealed.unlock(&passphrase).unwrap()).unwrap();
         let r = Redactor::default().with_known(known);
-        let text = "echo Juventus2019! | sudo -S\nmysql -pJuVentus2O19!\nJuventus2019";
+        let text = "echo Juventus2019! | sudo -S\nmysql -pJuVentus2O19!\nJuventus2019\n\
+                    jUVENTUS 2019! and Juventus2Ol9?";
         let found: Vec<_> = r
             .find(text)
             .into_iter()
@@ -401,7 +433,11 @@ mod given {
             found,
             [
                 (Kind::Known, "Juventus2019!"),
-                (Kind::Known, "JuVentus2O19!")
+                (Kind::Known, "JuVentus2O19!"),
+                // Capitals changed and a space put in by OCR, and a
+                // character read wrong.
+                (Kind::Known, "jUVENTUS 2019!"),
+                (Kind::Known, "Juventus2Ol9?"),
             ]
         );
     }

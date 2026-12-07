@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
 use wayrecall_core::account::Account;
-use wayrecall_core::known::MIN_CHARS;
+use wayrecall_core::known::{fold, MIN_CHARS};
 use wayrecall_core::pack::Level;
 use wayrecall_core::store::Store;
 use wayrecall_index::Index;
@@ -91,7 +91,7 @@ fn add(store: &Store, stdin: bool) -> Result<()> {
         let (mut given, mut short) = (0, 0);
         for line in std::io::stdin().lock().lines() {
             let line = Zeroizing::new(line?);
-            match line.chars().count() {
+            match fold(&line).len() {
                 0 => {}
                 n if n < MIN_CHARS => short += 1,
                 _ => {
@@ -141,7 +141,7 @@ fn import(store: &Store, file: &PathBuf, column: Option<&str>) -> Result<()> {
         let Some(password) = row.get(at).filter(|p| !p.is_empty()) else {
             continue;
         };
-        if password.chars().count() < MIN_CHARS {
+        if fold(password).len() < MIN_CHARS {
             short += 1;
             continue;
         }
@@ -238,7 +238,15 @@ pub fn redactor(store: &Store, account: &Account, index: &Index) -> Result<Redac
         redactor = redactor.with_model(model);
     }
     if known {
-        redactor = redactor.with_known(store.known(account)?);
+        let known = store.known(account)?;
+        if known.stale() > 0 {
+            eprintln!(
+                "{} passwords given with an older version are not recognised: \
+                 run `wayrecall redact forget` and give them again",
+                known.stale()
+            );
+        }
+        redactor = redactor.with_known(known);
     }
     Ok(redactor)
 }

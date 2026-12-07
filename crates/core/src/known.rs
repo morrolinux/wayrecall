@@ -26,31 +26,59 @@ use crate::{check_version, crypt, VERSION};
 pub const MIN_CHARS: usize = 6;
 pub const MAX_CHARS: usize = 256;
 
-/// What OCR mistakes for each other is taken as the same: O and 0, l, I and
-/// 1, and letters that look the same in capitals. One character for one, so
-/// that lengths do not change.
+/// Passwords at least this long are found with one character read wrong.
+pub const NEAR_CHARS: usize = 8;
+/// How passwords were folded before being hashed: entries made otherwise
+/// are not recognised and must be given again.
+const FOLD: u32 = 1;
+/// In place of the character that may be read wrong.
+const ANY: char = '\0';
+
+/// What OCR mistakes for each other is taken as the same: capitals and
+/// small letters, O and 0, I, l, | and 1, S and 5, B and 8, Z and 2. One
+/// character for one, so that lengths do not change.
 pub fn normalize(c: char) -> char {
-    match c {
-        'O' | 'o' => '0',
-        'I' | 'l' | '|' => '1',
-        'C' | 'S' | 'V' | 'W' | 'X' | 'Z' | 'P' | 'K' | 'U' => c.to_ascii_lowercase(),
+    match c.to_ascii_lowercase() {
+        'o' => '0',
+        'i' | 'l' | '|' => '1',
+        's' => '5',
+        'b' => '8',
+        'z' => '2',
         c => c,
     }
+}
+
+/// A password as hashed: normalized, without the spaces OCR puts in long
+/// strings.
+pub fn fold(password: &str) -> Vec<char> {
+    password
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(normalize)
+        .collect()
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     v: u32,
+    /// Absent before FOLD 1.
+    #[serde(default)]
+    fold: u32,
     chars: usize,
     print: String,
+    /// One for each character, with that character any.
+    #[serde(default)]
+    near: Vec<String>,
 }
 
 /// The passwords to recognise, while the archive is open.
 pub struct Known {
     salt: Zeroizing<[u8; 32]>,
     prints: HashSet<[u8; 32]>,
+    near: HashSet<[u8; 32]>,
     lengths: BTreeSet<usize>,
+    stale: usize,
 }
 
 impl Known {
@@ -68,11 +96,48 @@ impl Known {
         self.lengths.iter().copied()
     }
 
-    /// Whether these characters, already normalized, are one of them.
-    pub fn contains(&self, normalized: &[char]) -> bool {
-        self.lengths.contains(&normalized.len())
-            && self.prints.contains(&print(&self.salt, normalized))
+    /// Given with an older version: not recognised until given again.
+    pub fn stale(&self) -> usize {
+        self.stale
     }
+
+    /// Whether these characters, already normalized, are one of them, or,
+    /// if long enough, one of them with a character read wrong.
+    pub fn contains(&self, normalized: &[char]) -> bool {
+        let n = normalized.len();
+        if !self.lengths.contains(&n) {
+            return false;
+        }
+        if self.prints.contains(&print(&self.salt, normalized)) {
+            return true;
+        }
+        if n < NEAR_CHARS || self.near.is_empty() {
+            return false;
+        }
+        let mut chars = normalized.to_vec();
+        (0..n).any(|i| {
+            let c = std::mem::replace(&mut chars[i], ANY);
+            let found = self.near.contains(&print(&self.salt, &chars));
+            chars[i] = c;
+            found
+        })
+    }
+}
+
+/// The prints of the password with each character in turn any.
+fn near(salt: &[u8; 32], chars: &[char]) -> Vec<[u8; 32]> {
+    if chars.len() < NEAR_CHARS {
+        return Vec::new();
+    }
+    let mut chars = Zeroizing::new(chars.to_vec());
+    (0..chars.len())
+        .map(|i| {
+            let c = std::mem::replace(&mut chars[i], ANY);
+            let p = print(salt, &chars);
+            chars[i] = c;
+            p
+        })
+        .collect()
 }
 
 fn print(salt: &[u8; 32], normalized: &[char]) -> [u8; 32] {
@@ -128,7 +193,7 @@ impl Store {
 
     /// Gives a password to recognise. Needs no passphrase.
     pub fn add_known(&self, account: &AccountPublic, password: &str) -> Result<()> {
-        let chars: Vec<char> = password.chars().map(normalize).collect();
+        let chars = Zeroizing::new(fold(password));
         ensure!(
             chars.len() >= MIN_CHARS,
             "at least {MIN_CHARS} characters: shorter ones are found everywhere"
@@ -137,8 +202,10 @@ impl Store {
         let salt = self.known_salt(true)?.context("no salt")?;
         let entry = Entry {
             v: VERSION,
+            fold: FOLD,
             chars: chars.len(),
             print: to_hex(&print(&salt, &chars)),
+            near: near(&salt, &chars).iter().map(|p| to_hex(p)).collect(),
         };
         let json = Zeroizing::new(serde_json::to_vec(&entry)?);
         let sealed = crypt::encrypt(&crypt::parse_recipient(&account.read)?, &json)?;
@@ -156,12 +223,20 @@ impl Store {
         let mut known = Known {
             salt: self.known_salt(false)?.unwrap_or_default(),
             prints: HashSet::new(),
+            near: HashSet::new(),
             lengths: BTreeSet::new(),
+            stale: 0,
         };
         for (path, entry) in self.known_entries(account)? {
-            let print =
-                from_hex::<32>(&entry.print).with_context(|| format!("{}", path.display()))?;
-            known.prints.insert(print);
+            if entry.fold != FOLD {
+                known.stale += 1;
+                continue;
+            }
+            let hex = |h: &str| from_hex::<32>(h).with_context(|| format!("{}", path.display()));
+            known.prints.insert(hex(&entry.print)?);
+            for h in &entry.near {
+                known.near.insert(hex(h)?);
+            }
             known.lengths.insert(entry.chars);
         }
         Ok(known)
@@ -189,7 +264,7 @@ impl Store {
         let Some(salt) = self.known_salt(false)? else {
             return Ok(0);
         };
-        let chars: Vec<char> = password.chars().map(normalize).collect();
+        let chars = Zeroizing::new(fold(password));
         let wanted = to_hex(&print(&salt, &chars));
         let mut removed = 0;
         for (path, entry) in self.known_entries(account)? {

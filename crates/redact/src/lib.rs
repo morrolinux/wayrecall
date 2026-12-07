@@ -246,19 +246,19 @@ impl Redactor {
     }
 }
 
-/// Every piece of the line as long as a password given, hashed.
+/// Every piece of the line as long as a password given, hashed. Spaces are
+/// left out: OCR puts some in long strings.
 fn find_known(line: &str, start: usize, known: &Known, found: &mut Vec<Found>) {
-    let offsets: Vec<usize> = line
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain([line.len()])
-        .collect();
-    let chars: Vec<char> = line.chars().map(normalize).collect();
+    let (mut chars, mut spans) = (Vec::new(), Vec::new());
+    for (i, c) in line.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+        chars.push(normalize(c));
+        spans.push(i..i + c.len_utf8());
+    }
     for n in known.lengths() {
         for i in 0..(chars.len() + 1).saturating_sub(n) {
             if known.contains(&chars[i..i + n]) {
                 found.push(Found {
-                    range: start + offsets[i]..start + offsets[i + n],
+                    range: start + spans[i].start..start + spans[i + n - 1].end,
                     kind: Kind::Known,
                 });
             }

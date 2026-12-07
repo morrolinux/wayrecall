@@ -3,12 +3,15 @@
 //! Counts of characters, alone, in twos and in threes, from the words
 //! already read: in words, names and code few sequences come back often, in
 //! a password made at random hardly any. Each word counts once however often
-//! it was seen, so that a password shown many times is not learned as usual.
+//! it was seen, and twos and threes only when found in several words unlike
+//! each other: else a password read even once is learned as usual.
 //! The three counts are mixed, so that the measure stays about the same
 //! with little text read and with much.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+
+use wayrecall_core::known::normalize;
 
 /// With fewer words the counts say little: no word is judged.
 pub const MIN_WORDS: usize = 2_000;
@@ -19,6 +22,17 @@ const END: u8 = 3;
 const WEIGHTS: [f64; 3] = [0.6, 0.3, 0.1];
 /// For characters never seen.
 const SMOOTHING: f64 = 0.5;
+/// Twos and threes of characters count only when in this many words not
+/// alike: a password read once, or many times as OCR reads it a little
+/// differently each time, must not teach its own sequences, or it is no
+/// longer surprising.
+const SUPPORT: u32 = 2;
+/// A word at least this long that begins or ends another is the same word:
+/// a field read as it was typed, or a word OCR cut in two.
+const PIECE: usize = 6;
+/// Words with this many characters in a row in common are the same word,
+/// read each time with a different mistake.
+const SHARED: usize = 8;
 
 pub struct Model {
     threes: HashMap<u32, u32>,
@@ -76,6 +90,29 @@ impl Model {
                 }
             }
         }
+        let seen: Vec<&str> = seen.into_iter().collect();
+        let group = groups(&seen);
+        // In how many groups of words each pair and three are.
+        let mut members: HashMap<usize, Vec<&str>> = HashMap::new();
+        for (word, g) in seen.iter().zip(&group) {
+            members.entry(*g).or_default().push(word);
+        }
+        let (mut support3, mut support2) = (HashMap::new(), HashMap::new());
+        for words in members.values() {
+            let (mut threes, mut twos) = (HashSet::new(), HashSet::new());
+            for word in words {
+                for w in padded(word).windows(3) {
+                    threes.insert(three(w));
+                    twos.insert(two(&w[1..]));
+                }
+            }
+            for t in threes {
+                *support3.entry(t).or_insert(0u32) += 1;
+            }
+            for t in twos {
+                *support2.entry(t).or_insert(0u32) += 1;
+            }
+        }
         let mut model = Self {
             threes: HashMap::new(),
             before_two: HashMap::new(),
@@ -88,10 +125,14 @@ impl Model {
         };
         for word in seen {
             for w in padded(word).windows(3) {
-                *model.threes.entry(three(w)).or_default() += 1;
-                *model.before_two.entry(two(w)).or_default() += 1;
-                *model.twos.entry(two(&w[1..])).or_default() += 1;
-                model.before_one[usize::from(w[1])] += 1;
+                if support3.get(&three(w)).copied().unwrap_or(0) >= SUPPORT {
+                    *model.threes.entry(three(w)).or_default() += 1;
+                    *model.before_two.entry(two(w)).or_default() += 1;
+                }
+                if support2.get(&two(&w[1..])).copied().unwrap_or(0) >= SUPPORT {
+                    *model.twos.entry(two(&w[1..])).or_default() += 1;
+                    model.before_one[usize::from(w[1])] += 1;
+                }
                 model.ones[usize::from(w[2])] += 1;
                 model.total += 1.0;
             }
@@ -145,6 +186,61 @@ impl Model {
         }
         bits / (s.len() - 2) as f64
     }
+}
+
+/// For each word, its group: the words alike once capitals and what OCR
+/// mistakes for each other are set aside, beginning or ending one another,
+/// or with a long piece in common.
+fn groups(words: &[&str]) -> Vec<usize> {
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    let mut keys: Vec<String> = Vec::new();
+    let of: Vec<usize> = words
+        .iter()
+        .map(|w| {
+            let key: String = w.chars().map(normalize).collect();
+            *ids.entry(key.clone()).or_insert_with(|| {
+                keys.push(key);
+                keys.len() - 1
+            })
+        })
+        .collect();
+    let mut parent: Vec<usize> = (0..keys.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let reversed: Vec<String> = keys.iter().map(|k| k.chars().rev().collect()).collect();
+    for keys in [&keys, &reversed] {
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+        // The words this one begins with, shortest first.
+        let mut within: Vec<usize> = Vec::new();
+        for i in order {
+            while within
+                .last()
+                .is_some_and(|&j| !keys[i].starts_with(&keys[j]))
+            {
+                within.pop();
+            }
+            if let Some(&j) = within.last().filter(|&&j| keys[j].len() >= PIECE) {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                parent[a] = b;
+            }
+            within.push(i);
+        }
+    }
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    for (i, key) in keys.iter().enumerate() {
+        for at in 0..(key.len() + 1).saturating_sub(SHARED) {
+            let j = *first.entry(&key[at..at + SHARED]).or_insert(i);
+            let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+            parent[a] = b;
+        }
+    }
+    of.into_iter().map(|i| root(&mut parent, i)).collect()
 }
 
 fn padded(word: &str) -> Vec<u8> {

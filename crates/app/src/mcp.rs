@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use jiff::civil::Date;
-use wayrecall_core::known::MIN_CHARS;
+use wayrecall_core::known::{fold, MIN_CHARS};
 use wayrecall_core::mcp::{Exposure, Mcp, Paths, Redaction, BITS, MAX_HOURS, RANDOM_CHARS};
 use wayrecall_core::store::Store;
 use zeroize::Zeroizing;
@@ -605,7 +605,7 @@ impl McpTab {
                     .hint_text("a password to hide wherever it is read")
                     .desired_width(300.0),
             );
-            let long = self.password.chars().count() >= MIN_CHARS;
+            let long = fold(&self.password).len() >= MIN_CHARS;
             if ui
                 .add_enabled(long, egui::Button::new("Give"))
                 .on_disabled_hover_text(format!("At least {MIN_CHARS} characters."))
