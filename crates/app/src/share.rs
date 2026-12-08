@@ -2,6 +2,8 @@
 //! this app starts the MCP server.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CursorIcon, Rect, RichText, Ui};
@@ -12,6 +14,7 @@ use zeroize::Zeroizing;
 use crate::settings::{later, take, Pending};
 use crate::times;
 use crate::ui::ACCENT;
+use crate::worker::Secret;
 
 /// How often whether the server answers is looked at again.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
@@ -30,7 +33,14 @@ pub struct Sharing {
     open: bool,
     /// How long a share lasts, as set when the panel was opened.
     minutes: u32,
+    /// The passphrase, or the PIN of the security key.
     passphrase: Zeroizing<String>,
+    /// A security key opens the archive, and is used instead of the
+    /// passphrase, as when unlocking.
+    has_keys: bool,
+    with_key: bool,
+    /// Set while the security key waits to be touched.
+    touching: Arc<AtomicBool>,
     /// What the next share lets be read: the screens unless asked.
     sources: Sources,
 }
@@ -86,6 +96,13 @@ impl Sharing {
         self.open = true;
         self.said = None;
         self.minutes = store.mcp().map_or(60, |m| m.share_minutes);
+        // Read again, as keys may be added meanwhile; who added one wants
+        // it first.
+        let had = self.has_keys;
+        self.has_keys = crate::ui::has_keys(store);
+        if self.has_keys != had {
+            self.with_key = self.has_keys;
+        }
     }
 
     /// The button among those of the search options: whether it was
@@ -295,12 +312,23 @@ impl Sharing {
                     ));
                     ui.add_space(10.0);
                     let mut go = false;
+                    let (hint, unlocks) = match self.with_key {
+                        true => (
+                            "PIN of the security key",
+                            "The security key, with its PIN, unlocks the archive for the server.",
+                        ),
+                        false => (
+                            "passphrase",
+                            "The passphrase unlocks the archive for the server.",
+                        ),
+                    };
                     ui.horizontal(|ui| {
                         let field = ui.add_enabled(
                             !busy,
                             egui::TextEdit::singleline(&mut *self.passphrase)
+                                .id_salt(("share secret", self.with_key))
                                 .password(true)
-                                .hint_text("passphrase")
+                                .hint_text(hint)
                                 .desired_width(200.0),
                         );
                         let typed = !self.passphrase.trim().is_empty();
@@ -314,37 +342,56 @@ impl Sharing {
                                 .min_size(egui::vec2(70.0, 24.0));
                         go |= ui
                             .add_enabled(!busy && typed && some, share_button)
-                            .on_hover_text("The passphrase unlocks the archive for the server.")
+                            .on_hover_text(unlocks)
                             .on_disabled_hover_text(match some {
-                                true => "The passphrase unlocks the archive for the server.",
+                                true => unlocks,
                                 false => "Choose at least one source to share.",
                             })
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked();
                         if busy {
                             ui.spinner();
+                            if self.touching.load(Ordering::Relaxed) {
+                                ui.label("Touch the security key");
+                            }
                         }
                     });
+                    if self.has_keys && !busy {
+                        let other = match self.with_key {
+                            true => "Use the passphrase",
+                            false => "Use a security key",
+                        };
+                        if ui.link(other).clicked() {
+                            self.with_key = !self.with_key;
+                            self.passphrase = Zeroizing::default();
+                            self.said = None;
+                        }
+                    }
                     if go {
                         let typed = std::mem::take(&mut self.passphrase);
-                        let passphrase = Zeroizing::new(typed.trim().to_owned());
+                        let secret = match self.with_key {
+                            true => {
+                                self.touching.store(false, Ordering::Relaxed);
+                                Secret::Key {
+                                    pin: Zeroizing::new(
+                                        typed.trim_end_matches(['\r', '\n']).to_owned(),
+                                    ),
+                                    touching: self.touching.clone(),
+                                }
+                            }
+                            // Pasted ones often come with a line break.
+                            false => Secret::Passphrase(Zeroizing::new(typed.trim().to_owned())),
+                        };
                         let (recorder, archive) = (recorder.clone(), archive.to_owned());
                         let (store, minutes) = (store.clone(), self.minutes);
                         self.said = None;
                         self.doing = Some(later(ui.ctx(), move || {
-                            crate::mcp::share(
-                                &recorder,
-                                &archive,
-                                &store,
-                                &passphrase,
-                                minutes,
-                                &share,
-                            )
-                            .map(|()| {
-                                "Shared. MCP clients run `wayrecall mcp`: Settings, MCP says \
+                            crate::mcp::share(&recorder, &archive, &store, &secret, minutes, &share)
+                                .map(|()| {
+                                    "Shared. MCP clients run `wayrecall mcp`: Settings, MCP says \
                                  what to give them."
-                                    .to_owned()
-                            })
+                                        .to_owned()
+                                })
                         }));
                     }
                 }

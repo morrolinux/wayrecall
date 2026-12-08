@@ -796,7 +796,7 @@ impl App {
 
 /// Whether a security key opens the archive; read while locked, as keys may
 /// be added meanwhile.
-fn has_keys(store: &Store) -> bool {
+pub(crate) fn has_keys(store: &Store) -> bool {
     store
         .sealed_account()
         .is_ok_and(|sealed| !sealed.keys().is_empty())

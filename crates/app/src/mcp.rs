@@ -11,6 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -21,6 +22,7 @@ use zeroize::Zeroizing;
 
 use crate::settings::{later, take, Pending};
 use crate::times;
+use crate::worker::Secret;
 
 /// How often whether the server answers is looked at again.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
@@ -44,14 +46,15 @@ pub fn shared(store: &Store) -> Option<Share> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-/// Starts the server for what a search found, unlocked with the passphrase,
-/// to stop by itself after `minutes`; waits until it answers or gives up.
-/// What it says goes to its log.
+/// Starts the server for what a search found, unlocked with the passphrase
+/// or a security key and its PIN, to stop by itself after `minutes`; waits
+/// until it answers or gives up. What it says goes to its log, where the
+/// server asking for the key to be touched is looked for.
 pub fn share(
     recorder: &Path,
     archive: &Path,
     store: &Store,
-    passphrase: &str,
+    secret: &Secret,
     minutes: u32,
     share: &Share,
 ) -> Result<(), String> {
@@ -70,11 +73,22 @@ pub fn share(
         .mode(0o600)
         .open(&paths.log)
         .map_err(|e| format!("{}: {e}", paths.log.display()))?;
-    let mut child = Command::new(recorder)
+    // Only what this run writes is read for the touch.
+    let from = log.metadata().map_or(0, |m| m.len());
+    let (typed, key) = match secret {
+        Secret::Passphrase(passphrase) => (passphrase, None),
+        Secret::Key { pin, touching } => (pin, Some(touching)),
+    };
+    let mut command = Command::new(recorder);
+    command
         .arg("--archive")
         .arg(archive)
         .args(["mcp", "serve", "--share", "--stop-after"])
-        .arg(minutes.to_string())
+        .arg(minutes.to_string());
+    if key.is_some() {
+        command.arg("--key");
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(log)
@@ -83,33 +97,56 @@ pub fn share(
         .spawn()
         .map_err(|e| format!("{}: {e}", recorder.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
-        let typed = Zeroizing::new(format!("{passphrase}\n{what}\n"));
+        let typed = Zeroizing::new(format!("{}\n{what}\n", typed.as_str()));
         stdin
             .write_all(typed.as_bytes())
             .map_err(|e| format!("{e}"))?;
     }
     let started = Instant::now();
-    loop {
+    let result = loop {
+        if let Some(touching) = key {
+            // Until the server says something else after asking.
+            let said = read_from(&paths.log, from);
+            let last = said.lines().rev().find(|l| !l.trim().is_empty());
+            let asked = last.is_some_and(|l| l.contains("Touch the security key"));
+            touching.store(asked, Ordering::Relaxed);
+        }
         if running(store) {
             // Its end is waited for aside, so that it leaves nothing behind.
             std::thread::spawn(move || child.wait());
-            return Ok(());
+            break Ok(());
         }
         if let Ok(Some(_)) = child.try_wait() {
-            let said = std::fs::read_to_string(&paths.log).unwrap_or_default();
+            let said = read_from(&paths.log, from);
             let last = said
                 .lines()
                 .rev()
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("");
-            return Err(format!("the server stopped: {last}"));
+            break Err(format!("the server stopped: {last}"));
         }
         if started.elapsed() > Duration::from_secs(90) {
             std::thread::spawn(move || child.wait());
-            return Err("the server does not answer yet: see its log".into());
+            break Err("the server does not answer yet: see its log".into());
         }
         std::thread::sleep(Duration::from_millis(250));
+    };
+    if let Some(touching) = key {
+        touching.store(false, Ordering::Relaxed);
     }
+    result
+}
+
+/// What a file has from byte `from` on.
+fn read_from(path: &Path, from: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut text = String::new();
+    if let Ok(mut file) = std::fs::File::open(path) {
+        if file.seek(SeekFrom::Start(from)).is_ok() {
+            let _ = file.read_to_string(&mut text);
+        }
+    }
+    text
 }
 
 /// What the server is doing, as last looked at.
