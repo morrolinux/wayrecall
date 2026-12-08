@@ -4,7 +4,9 @@
 //! In between, what is written on the screens before and after a moment is
 //! compared: where they have little in common, something else began. Words
 //! that a screen nearly always shows (menus, bars, a system monitor) do not
-//! count. Conversations are not cut.
+//! count, nor do those read only now and then, as small changing text is
+//! read wrong a little differently each time. Conversations are not cut, and
+//! a screen on which nothing changes is not cut either, however long.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -94,11 +96,62 @@ struct Text {
     news: f64,
 }
 
+/// Pages of a screen read this close in time to one are its neighbours.
+const STEADY_MS: u64 = 30_000;
+
+/// The words of each page that are also on at least half of its screen's
+/// pages around it. Others were read wrong: small text that keeps changing,
+/// as in a system monitor, is read differently almost every time, and those
+/// words, never seen before, would seem the most telling of all.
+fn steady(day: &Day) -> Vec<HashSet<Word>> {
+    let read: Vec<HashSet<Word>> = day
+        .pages
+        .iter()
+        .map(|p| p.lines.iter().flat_map(|l| words(&l.text)).collect())
+        .collect();
+    let mut by_screen: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, page) in day.pages.iter().enumerate() {
+        by_screen.entry(&page.screen).or_default().push(i);
+    }
+    let mut out = vec![HashSet::new(); read.len()];
+    for pages in by_screen.values() {
+        // How many pages of the window have each word.
+        let mut count: HashMap<Word, usize> = HashMap::new();
+        let (mut first, mut next) = (0, 0);
+        for &i in pages {
+            let at = day.pages[i].unix_ms;
+            while next < pages.len() && day.pages[pages[next]].unix_ms <= at + STEADY_MS {
+                for w in &read[pages[next]] {
+                    *count.entry(*w).or_default() += 1;
+                }
+                next += 1;
+            }
+            while day.pages[pages[first]].unix_ms + STEADY_MS < at {
+                for w in &read[pages[first]] {
+                    let n = count.get_mut(w).expect("counted when it came in");
+                    *n -= 1;
+                    if *n == 0 {
+                        count.remove(w);
+                    }
+                }
+                first += 1;
+            }
+            let around = next - first;
+            out[i] = read[i]
+                .iter()
+                .filter(|w| 2 * count[*w] >= around)
+                .copied()
+                .collect();
+        }
+    }
+    out
+}
+
 fn texts(day: &Day) -> Vec<Text> {
+    let steady = steady(day);
     let mut last: HashMap<&str, HashSet<Word>> = HashMap::new();
     let mut pages: Vec<(u64, &str, HashSet<Word>)> = Vec::new();
-    for page in &day.pages {
-        let words: HashSet<Word> = page.lines.iter().flat_map(|l| words(&l.text)).collect();
+    for (page, words) in day.pages.iter().zip(steady) {
         // A screen that only sits there says nothing about what goes on.
         if last.get(page.screen.as_str()) == Some(&words) {
             continue;
@@ -268,11 +321,17 @@ fn cuts((from, to): (u64, u64), texts: &[Text], talks: &[(u64, u64)], params: &P
             cuts.push(*at);
         }
     }
-    // Too long: at the least alike point there is, or in the middle.
+    // Too long: at the least alike point there is; in the middle only while
+    // somebody talks. Where nothing changes, nothing is cut: hours of an idle
+    // screen are one scene.
     let longest = params.longest.max(2 * params.shortest) * MIN_MS;
+    let mut whole: Vec<u64> = Vec::new();
     loop {
         cuts.sort_unstable();
-        let Some(long) = cuts.windows(2).find(|w| w[1] - w[0] > longest) else {
+        let Some(long) = cuts
+            .windows(2)
+            .find(|w| w[1] - w[0] > longest && !whole.contains(&w[0]))
+        else {
             break;
         };
         let (a, b) = (long[0], long[1]);
@@ -280,7 +339,12 @@ fn cuts((from, to): (u64, u64), texts: &[Text], talks: &[(u64, u64)], params: &P
             .iter()
             .map(|(at, _)| *at)
             .find(|at| at.saturating_sub(a) >= shortest && b.saturating_sub(*at) >= shortest);
-        cuts.push(best.unwrap_or(a + longest.min((b - a) / 2)));
+        let talking = talks.iter().any(|(x, y)| *x < b && *y > a);
+        match best {
+            Some(at) => cuts.push(at),
+            None if talking => cuts.push(a + longest.min((b - a) / 2)),
+            None => whole.push(a),
+        }
     }
     cuts
 }
@@ -514,6 +578,53 @@ mod tests {
         let mut c = Case::default();
         monitor(&mut c, "M", 20, 5.0);
         assert_eq!(c.scenes().len(), 1);
+    }
+
+    /// Letters that the reader makes of a small, changing picture: other ones
+    /// almost every time.
+    fn misread(n: u64) -> String {
+        let mut x = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (0..3)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let letters: String = (0..5)
+                    .map(|i| char::from(b'a' + ((x >> (i * 5 + 20)) % 26) as u8))
+                    .collect();
+                letters
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn a_still_screen_with_a_widget_is_one_scene() {
+        // Hours of the same desktop, read again at every change of a small
+        // monitor on it: the same labels, other numbers, and a few words
+        // read wrong each time.
+        let mut c = Case::default();
+        let mut i = 0;
+        for minute in 0..8 * 60 {
+            for second in (0..60).step_by(5) {
+                i += 1;
+                let text = format!("Memory Network Processes {} {}", i * 7, misread(i));
+                c.page("A", minute as f64 + second as f64 / 60.0, &text);
+            }
+        }
+        assert_eq!(c.scenes(), [(0, 480)]);
+    }
+
+    #[test]
+    fn misread_words_do_not_hide_a_change() {
+        let mut c = Case::default();
+        for i in 0..20 * 12 {
+            let minute = i as f64 / 12.0;
+            let topic = if minute < 10.0 { "mail" } else { "code" };
+            let text = format!("{} {}", about(topic, i / 12), misread(i));
+            c.page("A", minute, &text);
+        }
+        assert_eq!(c.scenes(), [(0, 10), (10, 10)]);
     }
 
     #[test]

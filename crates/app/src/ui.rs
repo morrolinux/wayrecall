@@ -1380,11 +1380,58 @@ fn tune(open: &mut Open, ui: &mut Ui) {
     let before = open.params.clone();
     let p = &mut open.params;
     ui.horizontal_wrapped(|ui| {
-        ui.add(egui::Slider::new(&mut p.alike, 0.0..=1.0).text("cut below likeness"));
-        ui.add(egui::Slider::new(&mut p.window, 1..=10).text("compare min"));
-        ui.add(egui::Slider::new(&mut p.shortest, 1..=15).text("shortest min"));
-        ui.add(egui::Slider::new(&mut p.longest, 5..=120).text("longest min"));
-        ui.add(egui::Slider::new(&mut p.talk, 1..=20).text("conversation min"));
+        // Shown as how much changes, as that is what makes a new scene.
+        let mut change = ((1.0 - p.alike) * 100.0).round();
+        let moved = ui
+            .add(
+                egui::Slider::new(&mut change, 0.0..=100.0)
+                    .suffix(" %")
+                    .text("new text to start a scene"),
+            )
+            .on_hover_text(
+                "Text read on the screens a few minutes before a moment is compared \
+             with the text after it. Where at least this much of it is new, \
+             a new scene begins. Lower: more, shorter scenes. Words always on \
+             screen (bars, menus, a system monitor) and words read wrong do not count.",
+            )
+            .changed();
+        if moved {
+            p.alike = 1.0 - change / 100.0;
+        }
+        ui.add(
+            egui::Slider::new(&mut p.window, 1..=10)
+                .suffix(" min")
+                .text("compared"),
+        )
+        .on_hover_text(
+            "How many minutes of text, before and after each moment, are compared. \
+                 Longer: a short look elsewhere does not start a scene.",
+        );
+        ui.add(
+            egui::Slider::new(&mut p.shortest, 1..=15)
+                .suffix(" min")
+                .text("shortest scene"),
+        )
+        .on_hover_text("Scenes never begin closer together than this.");
+        ui.add(
+            egui::Slider::new(&mut p.longest, 5..=120)
+                .suffix(" min")
+                .text("longest scene"),
+        )
+        .on_hover_text(
+            "Longer scenes are divided where the text changes most, or in the \
+                 middle of a long conversation. Where nothing changes on screen, \
+                 a scene stays whole however long it is.",
+        );
+        ui.add(
+            egui::Slider::new(&mut p.talk, 1..=20)
+                .suffix(" min")
+                .text("conversation"),
+        )
+        .on_hover_text(
+            "Somebody talking at least this long, with pauses under a minute and \
+                 a half, is a conversation: never divided into two scenes.",
+        );
         if ui.button("Defaults").clicked() {
             *p = Params::default();
         }
