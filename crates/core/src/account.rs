@@ -52,6 +52,38 @@ pub struct SealedAccount {
     /// age files, in hex.
     by_passphrase: String,
     by_recovery: String,
+    /// Absent until a key is added, so that files without keys stay as
+    /// they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by_keys: Option<SecurityKeys>,
+}
+
+/// Security keys (FIDO2) that open the account, each with its PIN.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityKeys {
+    /// Asked of every key, in hex: it is not secret, and one salt lets a
+    /// single touch find which key is plugged in.
+    salt: String,
+    keys: Vec<SealedByKey>,
+}
+
+/// The account secret, encrypted with what one key gives for its credential.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealedByKey {
+    pub name: String,
+    /// The credential's id, in hex; the key needs it, as it keeps none.
+    credential: String,
+    /// age file, in hex.
+    sealed: String,
+}
+
+/// What a key gave for a credential made on it, to add it.
+pub struct NewKey {
+    pub name: String,
+    pub credential: Vec<u8>,
+    pub secret: Zeroizing<[u8; 32]>,
 }
 
 /// An unlocked account. Never written to disk.
@@ -78,6 +110,7 @@ impl Account {
             public: account.public(),
             by_passphrase: account.seal(&kdf.identity(&passphrase)?)?,
             by_recovery: account.seal(&recovery_identity(&recovery_secret)?)?,
+            by_keys: None,
             kdf,
         };
         let recovery = Zeroizing::new(bech32::encode_upper::<Bech32m>(
@@ -133,6 +166,37 @@ impl Account {
         Ok(passphrase)
     }
 
+    /// Lets a security key open the account. Old copies of the file do not
+    /// know it.
+    pub fn add_key(&self, sealed: &mut SealedAccount, key: NewKey) -> Result<()> {
+        ensure!(sealed.public == self.public(), "another account");
+        let name = key.name.trim();
+        ensure!(
+            !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control),
+            "a key's name is 1 to 64 characters, on one line"
+        );
+        ensure!(!key.credential.is_empty(), "a key without credential");
+        let keys = sealed.by_keys.get_or_insert_with(|| SecurityKeys {
+            salt: String::new(),
+            keys: Vec::new(),
+        });
+        ensure!(
+            keys.keys.iter().all(|k| k.name != name),
+            "a key named \"{name}\" already opens this account"
+        );
+        let credential = crate::bytes::to_hex(&key.credential);
+        ensure!(
+            keys.keys.iter().all(|k| k.credential != credential),
+            "this key already opens this account"
+        );
+        keys.keys.push(SealedByKey {
+            name: name.to_owned(),
+            credential,
+            sealed: self.seal(&key_identity(&key.secret)?)?,
+        });
+        Ok(())
+    }
+
     /// Admits a device, after its fingerprint was compared by a person.
     pub fn certify(&self, device: &DevicePublic) -> Result<Signed> {
         device.check()?;
@@ -148,6 +212,10 @@ impl Account {
             &self.sign,
         )
     }
+}
+
+fn key_identity(secret: &[u8; 32]) -> Result<Identity> {
+    crypt::identity_from(&*crypt::derive(secret, "security-key-wrap")?)
 }
 
 fn recovery_identity(secret: &[u8; 32]) -> Result<Identity> {
@@ -177,6 +245,61 @@ impl SealedAccount {
             Zeroizing::new(<[u8; 32]>::try_from(bytes.as_slice()).context("recovery key length")?);
         self.open(&self.by_recovery, &recovery_identity(&secret)?)
             .context("wrong recovery key, or damaged account file")
+    }
+
+    /// Keys that open the account, by name.
+    pub fn keys(&self) -> Vec<&str> {
+        self.by_keys
+            .iter()
+            .flat_map(|k| &k.keys)
+            .map(|k| k.name.as_str())
+            .collect()
+    }
+
+    /// What to ask of a key: the ids of the credentials, and the salt. The
+    /// salt is made the first time.
+    pub fn key_request(&mut self) -> Result<(Vec<Vec<u8>>, [u8; 32])> {
+        let keys = self.by_keys.get_or_insert_with(|| SecurityKeys {
+            salt: String::new(),
+            keys: Vec::new(),
+        });
+        if keys.salt.is_empty() {
+            keys.salt = crate::bytes::to_hex(&random::<32>()?);
+        }
+        let salt = crate::bytes::from_hex::<32>(&keys.salt)?;
+        let ids = keys
+            .keys
+            .iter()
+            .map(|k| unhex(&k.credential))
+            .collect::<Result<_>>()?;
+        Ok((ids, salt))
+    }
+
+    /// With what a key gave for the credential at `which` of `key_request`.
+    pub fn unlock_with_key(&self, which: usize, secret: &[u8; 32]) -> Result<Account> {
+        check_version(self.v)?;
+        let key = self
+            .by_keys
+            .as_ref()
+            .and_then(|k| k.keys.get(which))
+            .context("no such security key")?;
+        self.open(&key.sealed, &key_identity(secret)?)
+            .with_context(|| format!("the key \"{}\" did not open the account", key.name))
+    }
+
+    /// The key no longer opens this file; copies made before still open
+    /// with it.
+    pub fn remove_key(&mut self, name: &str) -> Result<()> {
+        let keys = self
+            .by_keys
+            .as_mut()
+            .filter(|k| k.keys.iter().any(|k| k.name == name))
+            .with_context(|| format!("no key named \"{name}\""))?;
+        keys.keys.retain(|k| k.name != name);
+        if keys.keys.is_empty() {
+            self.by_keys = None;
+        }
+        Ok(())
     }
 
     fn open(&self, sealed: &str, identity: &Identity) -> Result<Account> {

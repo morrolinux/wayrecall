@@ -9,6 +9,7 @@ mod mcp;
 mod prompt;
 mod reading;
 mod redaction;
+mod security_key;
 mod service;
 mod speech_model;
 mod storage;
@@ -165,6 +166,12 @@ enum Command {
         #[command(subcommand)]
         action: redaction::Action,
     },
+    /// Security keys (FIDO2), such as a YubiKey, that open the archive with
+    /// their PIN.
+    Key {
+        #[command(subcommand)]
+        action: security_key::Action,
+    },
     /// Replace the passphrase.
     ChangePassphrase {
         #[command(flatten)]
@@ -288,6 +295,7 @@ fn command() -> Result<()> {
         Command::Storage { action } => storage::run(&action, location),
         Command::Mcp { action } => mcp::run(action.as_ref(), location),
         Command::Redact { action } => redaction::run(&action, location),
+        Command::Key { action } => security_key::run(&action, location),
         Command::ChangePassphrase { unlock } => archive::change_passphrase(location, &unlock),
     }
 }

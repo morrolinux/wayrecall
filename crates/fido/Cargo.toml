@@ -1,0 +1,13 @@
+[package]
+name = "wayrecall-fido"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Security keys (FIDO2) through the system's libfido2, loaded when asked for"
+
+[dependencies]
+anyhow = "1"
+getrandom = "0.3"
+libc = "0.2"
+wayrecall-core = { path = "../core" }
+zeroize = "1"

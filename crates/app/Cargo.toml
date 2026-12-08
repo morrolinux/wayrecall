@@ -22,6 +22,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt"] }
 wayrecall-audio = { path = "../audio" }
 wayrecall-core = { path = "../core" }
+wayrecall-fido = { path = "../fido" }
 wayrecall-index = { path = "../index" }
 wayrecall-storage = { path = "../storage" }
 wayrecall-view = { path = "../view" }

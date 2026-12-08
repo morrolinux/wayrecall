@@ -8,6 +8,7 @@ mod composite;
 mod estimate;
 mod frames;
 mod home;
+mod keys;
 mod mcp;
 mod player;
 mod prefs;

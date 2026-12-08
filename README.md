@@ -36,6 +36,7 @@ wayrecall export --out DIR              # plain files, delete them when done
 wayrecall retention [--full DAYS] [--apply]   # defaults: full pictures 5 days, reduced 90
 wayrecall verify [--deep]               # --deep also decrypts everything
 wayrecall change-passphrase
+wayrecall key add NAME                  # a security key (YubiKey...) opens it too, with its PIN
 ```
 
 Text is read on the PC, from every full picture stored, by a background thread at the lowest priority (`--no-ocr` turns it off). Passwords and messages on the screen are read too, and text is kept 90 days against 5 for pictures: use `wayrecall retention --text DAYS`. Reading adds about 160 MB of memory and is limited to 40% of one core on average; when a screen changes faster, some pictures are not read. The search index is encrypted and can be deleted at any time.
@@ -107,7 +108,9 @@ wayrecall storage status | verify
 
 `storage leave` brings every pack back, each checked against the manifest, and only then deletes from the bucket what this PC put there and forgets the bucket; stopped halfway, it can be run again. The recorder must be stopped meanwhile, and `service install` run again after, to take the network away. In the app: Storage, "on this PC only"; it stops the service, and installs it again without network, by itself. While much waits to be sent, or comes back, a bar under the search says how far it went; the size shown there counts what is in the bucket too.
 
-Reading commands ask for the passphrase (`--recovery` for the recovery key). What is being recorded can be read once its time slot (5 minutes; `wayrecall settings --slot 1|2|5|10`) is over or recording stops. Nothing can be kept longer than text.
+Reading commands ask for the passphrase (`--recovery` for the recovery key, `--key` for a security key).
+
+A FIDO2 security key, such as a YubiKey, can open the archive instead of the passphrase: `wayrecall key add NAME` asks for the passphrase, then for the key's PIN and two touches. The key must have a PIN, and it is always asked. Add a spare key the same way; `key list` and `key remove NAME` show and take them away, though copies of the account file made before (as the one in a bucket) still open with a removed key. The app then offers "Use a security key" on its lock screen. Keys need libfido2 (`libfido2` on Fedora, `libfido2-1` on Debian and Ubuntu), loaded only when a key is used. The passphrase and the recovery key keep working: keep them. What is being recorded can be read once its time slot (5 minutes; `wayrecall settings --slot 1|2|5|10`) is over or recording stops. Nothing can be kept longer than text.
 
 Every screen is captured unless some are chosen: `wayrecall settings --screens DP-1,DP-2` (`all` for all again; `wayrecall probe` lists the names). It also holds for the service, from its next start. `run --output NAME` overrides it.
 

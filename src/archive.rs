@@ -49,8 +49,12 @@ impl Location {
 #[derive(Args)]
 pub struct Unlock {
     /// Unlock with the recovery key instead of the passphrase.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "key")]
     recovery: bool,
+    /// Unlock with a security key (FIDO2) and its PIN instead of the
+    /// passphrase; see `wayrecall key`.
+    #[arg(long)]
+    key: bool,
 }
 
 impl Unlock {
@@ -58,6 +62,15 @@ impl Unlock {
         let sealed = store.sealed_account()?;
         if self.recovery {
             sealed.recover(&prompt::secret("Recovery key: ")?)
+        } else if self.key {
+            ensure!(
+                !sealed.keys().is_empty(),
+                "no security key opens this archive: add one with `wayrecall key add`"
+            );
+            let pin = prompt::secret("PIN of the security key: ")?;
+            wayrecall_fido::unlock(&sealed, pin.trim_end_matches(['\r', '\n']), &mut || {
+                eprintln!("Touch the security key.")
+            })
         } else {
             sealed.unlock(&prompt::secret("Passphrase: ")?)
         }

@@ -1,6 +1,7 @@
 //! The window: locked, or showing scenes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use crate::prefs::Prefs;
 use crate::scene::View;
 use crate::settings::{later, take, Pending, Probed};
 use crate::times;
-use crate::worker::{Answer, Ask, Key, Size, Want, Worker};
+use crate::worker::{Answer, Ask, Key, Secret, Size, Want, Worker};
 
 pub const ACCENT: Color32 = Color32::from_rgb(255, 170, 60);
 /// Textures kept: some hundred megabytes at most.
@@ -545,6 +546,12 @@ pub struct App {
     typed: Zeroizing<String>,
     refused: Option<String>,
     unlocking: bool,
+    /// A security key opens the archive, and is used instead of the
+    /// passphrase.
+    has_keys: bool,
+    with_key: bool,
+    /// Set while the security key waits to be touched.
+    touching: Arc<AtomicBool>,
     open: Option<Box<Open>>,
     /// Told apart from the summary of the same name: kept while locked.
     params: Params,
@@ -582,6 +589,8 @@ impl App {
                 crate::transfer::resume(&archive)
             }))
         };
+        // Who added a key wants it first.
+        let keys = has_keys(&store);
         Self {
             store,
             lock_after,
@@ -589,6 +598,9 @@ impl App {
             typed: Zeroizing::new(String::new()),
             refused: None,
             unlocking: false,
+            has_keys: keys,
+            with_key: keys,
+            touching: Arc::default(),
             open: None,
             params: Params::default(),
             archive,
@@ -639,21 +651,27 @@ impl App {
         }
         self.unlocking = false;
         self.typed.zeroize();
+        self.has_keys = has_keys(&self.store);
+        // A wrong PIN or passphrase keeps the choice.
+        self.with_key &= self.has_keys;
         forget(ctx);
     }
 
     fn unlock(&mut self, ctx: &egui::Context) {
         let typed = std::mem::replace(&mut self.typed, Zeroizing::new(String::new()));
-        // Pasted ones often come with a line break.
-        let passphrase = Zeroizing::new(typed.trim().to_owned());
+        let secret = if self.with_key {
+            self.touching.store(false, Ordering::Relaxed);
+            Secret::Key {
+                pin: Zeroizing::new(typed.trim_end_matches(['\r', '\n']).to_owned()),
+                touching: self.touching.clone(),
+            }
+        } else {
+            // Pasted ones often come with a line break.
+            Secret::Passphrase(Zeroizing::new(typed.trim().to_owned()))
+        };
         forget(ctx);
         self.refused = None;
-        let started = Worker::start(
-            self.store.clone(),
-            ctx.clone(),
-            passphrase,
-            self.params.clone(),
-        );
+        let started = Worker::start(self.store.clone(), ctx.clone(), secret, self.params.clone());
         match started {
             Ok(worker) => {
                 self.unlocking = true;
@@ -724,12 +742,22 @@ impl App {
                 ui.add_space(12.0);
                 if self.unlocking {
                     ui.spinner();
+                    if self.touching.load(Ordering::Relaxed) {
+                        ui.add_space(8.0);
+                        ui.label("Touch the security key");
+                    }
                     return;
                 }
+                let hint = if self.with_key {
+                    "PIN of the security key"
+                } else {
+                    "Passphrase"
+                };
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut *self.typed)
+                        .id_salt(self.with_key)
                         .password(true)
-                        .hint_text("Passphrase")
+                        .hint_text(hint)
                         .desired_width(380.0),
                 );
                 // Nothing else here takes the keyboard, unless the settings
@@ -744,6 +772,19 @@ impl App {
                     let ctx = ui.ctx().clone();
                     self.unlock(&ctx);
                 }
+                if self.has_keys {
+                    ui.add_space(8.0);
+                    let other = if self.with_key {
+                        "Use the passphrase"
+                    } else {
+                        "Use a security key"
+                    };
+                    if ui.link(other).clicked() {
+                        self.with_key = !self.with_key;
+                        self.typed.zeroize();
+                        self.refused = None;
+                    }
+                }
                 if let Some(why) = &self.refused {
                     ui.add_space(8.0);
                     ui.colored_label(ui.visuals().error_fg_color, why);
@@ -751,6 +792,14 @@ impl App {
             });
         });
     }
+}
+
+/// Whether a security key opens the archive; read while locked, as keys may
+/// be added meanwhile.
+fn has_keys(store: &Store) -> bool {
+    store
+        .sealed_account()
+        .is_ok_and(|sealed| !sealed.keys().is_empty())
 }
 
 /// Text fields remember what was typed, to undo it.
@@ -832,6 +881,10 @@ impl eframe::App for App {
         if let Some(panel) = &mut self.settings {
             panel.set_app(self.open.is_some(), self.leaving.is_some());
             let open = panel.show(&ctx);
+            if panel.take_keys_changed() {
+                self.has_keys = has_keys(&self.store);
+                self.with_key = self.has_keys;
+            }
             if let Some(job) = panel.take_leave() {
                 if let Some(o) = &self.open {
                     let job = Arc::new(job);

@@ -2,6 +2,7 @@
 //! worker drops the keys.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -282,12 +283,7 @@ impl Out {
 }
 
 impl Worker {
-    pub fn start(
-        store: Store,
-        ctx: egui::Context,
-        passphrase: Zeroizing<String>,
-        params: Params,
-    ) -> Result<Self> {
+    pub fn start(store: Store, ctx: egui::Context, secret: Secret, params: Params) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         let pool = Arc::new(Pool::default());
         let (tx, answers) = mpsc::channel();
@@ -295,8 +291,8 @@ impl Worker {
         std::thread::Builder::new()
             .name("archive".into())
             .spawn(move || {
-                let opened = open(&store, &passphrase, painters());
-                drop(passphrase);
+                let opened = open(&store, &secret, &out.ctx, painters());
+                drop(secret);
                 match opened {
                     Ok((account, reader, readers, search, since)) => {
                         let small = frames::Shared::default();
@@ -380,13 +376,43 @@ fn leave(unlocked: &Unlocked, job: Arc<crate::transfer::Leaving>, out: &Out) {
     }
 }
 
+/// What opens the account.
+pub enum Secret {
+    Passphrase(Zeroizing<String>),
+    /// The PIN of a security key, which is then touched. `touching` is set
+    /// while the key waits for it.
+    Key {
+        pin: Zeroizing<String>,
+        touching: Arc<AtomicBool>,
+    },
+}
+
+impl Secret {
+    fn unlock(&self, store: &Store, ctx: &egui::Context) -> Result<Account> {
+        let sealed = store.sealed_account()?;
+        match self {
+            Self::Passphrase(passphrase) => sealed.unlock(passphrase),
+            Self::Key { pin, touching } => {
+                let unlocked = wayrecall_fido::unlock(&sealed, pin, &mut || {
+                    touching.store(true, Ordering::Relaxed);
+                    ctx.request_repaint();
+                });
+                touching.store(false, Ordering::Relaxed);
+                ctx.request_repaint();
+                unlocked
+            }
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn open(
     store: &Store,
-    passphrase: &str,
+    secret: &Secret,
+    ctx: &egui::Context,
     painters: usize,
 ) -> Result<(Arc<Account>, Reader, Vec<Reader>, Search, u64)> {
-    let account: Arc<Account> = Arc::new(store.sealed_account()?.unlock(passphrase)?);
+    let account: Arc<Account> = Arc::new(secret.unlock(store, ctx)?);
     // A bucket set while the app is open is read too.
     let reader = wayrecall_storage::following(store, account.clone())?;
     let readers = (0..painters)

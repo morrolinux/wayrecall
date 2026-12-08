@@ -215,6 +215,15 @@ impl Store {
         read_json(&self.path("account/account.json"))
     }
 
+    /// After its security keys changed; only for the same account.
+    pub fn save_sealed_account(&self, sealed: &SealedAccount) -> Result<()> {
+        ensure!(
+            self.sealed_account()?.public == sealed.public,
+            "another account"
+        );
+        write_json(&self.path("account/account.json"), sealed)
+    }
+
     pub fn change_passphrase(&self, account: &Account) -> Result<NewPassphrase<'_>> {
         let mut sealed = self.sealed_account()?;
         let passphrase = account.change_passphrase(&mut sealed)?;

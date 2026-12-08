@@ -52,7 +52,7 @@ Lo sblocco del singolo PC serve quindi **solo a leggere**. Registrazione e caric
 
 ```
 passphrase ─Argon2id─┐
-                     ├─▶ segreto account (32 byte casuali)
+chiave FIDO2 + PIN ──┼─▶ segreto account (32 byte casuali)
 chiave di recupero ──┘        ├─HKDF─▶ lettura account  (cifratura)
                               └─HKDF─▶ firma account    (Ed25519)
 
@@ -61,9 +61,10 @@ firma account ──certifica──▶ firma PC ──firma──▶ manifest
 ```
 
 ### 4.1 Account
-- Segreto di 32 byte, generato una volta. È conservato solo cifrato, in due copie: sotto la passphrase e sotto la chiave di recupero.
+- Segreto di 32 byte, generato una volta. È conservato solo cifrato: sotto la passphrase, sotto la chiave di recupero e sotto ogni chiave di sicurezza aggiunta.
 - Passphrase: 7 parole da una lista di 7776, circa 90 bit, sempre generata. Argon2id con parametri scritti nel file: oggi 256 MiB, 3 passaggi, 4 corsie, che sono anche il minimo accettato. Il valore non è stato scelto misurando.
 - Chiave di recupero: 256 bit casuali, stampata una volta con un codice di controllo.
+- Chiavi di sicurezza FIDO2 (YubiKey e simili), facoltative e quante si vuole: ognuna è un'altra copia cifrata del segreto, sotto HKDF dei 32 byte che la chiave dà con l'estensione `hmac-secret` per una sua credenziale e un sale. Il sale è uno per account, così un solo tocco trova quale chiave è inserita; non è segreto. La credenziale non è residente (non occupa posto sulla chiave): il suo id sta nel file dell'account. **Il PIN è obbligatorio**: la chiave deve averne uno, ogni sblocco lo usa (quindi sempre il segreto "con verifica dell'utente") e, dove la chiave lo sa fare, la credenziale è creata con `credProtect` livello 3, che la chiave rifiuta senza PIN. Chi ruba la chiave e una copia del file deve anche conoscere il PIN, che la chiave blocca dopo 8 errori. libfido2 è caricata solo quando serve (`dlopen`), così i programmi girano anche senza. Togliere una chiave vale come cambiare la passphrase: le copie vecchie del file si aprono ancora con essa.
 - Cambiare la passphrase riscrive solo il blocco cifrato. Chi ha già copiato quello vecchio può ancora aprirlo con la vecchia passphrase: se è compromessa va **ruotato l'account**, che protegge i dati nuovi e non quelli già copiati.
 
 ### 4.2 PC

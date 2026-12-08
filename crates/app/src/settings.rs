@@ -28,6 +28,7 @@ enum Tab {
     Audio,
     Keep,
     Storage,
+    Keys,
     Shortcuts,
     Mcp,
 }
@@ -115,6 +116,7 @@ pub struct Panel {
     used: Option<u64>,
     used_in_all: Option<u64>,
     storage: crate::storage::Storage,
+    keys: crate::keys::KeysTab,
     mcp: crate::mcp::McpTab,
 }
 
@@ -148,6 +150,7 @@ impl Panel {
             let here = estimate::on_disk(&folder);
             (here, here + estimate::in_bucket(&measuring_store))
         }));
+        let keys = crate::keys::KeysTab::new(ctx, store.clone());
         let mut panel = Self {
             tab: Tab::Recorder,
             store,
@@ -168,6 +171,7 @@ impl Panel {
             used: None,
             used_in_all: None,
             storage,
+            keys,
             mcp,
         };
         panel.look(ctx);
@@ -200,6 +204,11 @@ impl Panel {
                 self.service.installed,
             )
         })
+    }
+
+    /// Whether security keys were added or removed since last asked.
+    pub fn take_keys_changed(&mut self) -> bool {
+        self.keys.take_changed()
     }
 
     /// The archive came back, or not.
@@ -244,6 +253,7 @@ impl Panel {
                     (Tab::Audio, "Audio"),
                     (Tab::Keep, "Keep"),
                     (Tab::Storage, "Storage"),
+                    (Tab::Keys, "Keys"),
                     (Tab::Shortcuts, "Shortcuts"),
                     (Tab::Mcp, "MCP"),
                 ] {
@@ -260,6 +270,7 @@ impl Panel {
                     Tab::Audio => self.audio_tab(ui),
                     Tab::Keep => self.keep_tab(ui),
                     Tab::Storage => self.storage.show(ui, self.used, self.service.installed),
+                    Tab::Keys => self.keys.show(ui),
                     Tab::Shortcuts => self.shortcuts_tab(ui),
                     Tab::Mcp => self.mcp.show(ui),
                 }
@@ -310,7 +321,8 @@ impl Panel {
                 ));
             }
         }
-        if modal.should_close() && self.doing.is_none() && !self.storage.busy() {
+        if modal.should_close() && self.doing.is_none() && !self.storage.busy() && !self.keys.busy()
+        {
             open = false;
         }
         open
