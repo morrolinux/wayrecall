@@ -1019,10 +1019,9 @@ fn lanes(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
         }
         let glyph =
             Rect::from_center_size(pos2(rect.left() + 11.0, lane.center().y), vec2(13.0, 13.0));
-        let draw: crate::chrome::Draw = match (is_screen, name.as_str()) {
-            (true, _) => crate::chrome::screen,
-            (false, "microphone") => crate::chrome::microphone,
-            _ => crate::chrome::speaker,
+        let draw = match is_screen {
+            true => crate::chrome::screen,
+            false => track_icon(name),
         };
         if !is_screen && !off {
             ink = color(name);
@@ -1264,7 +1263,9 @@ fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
                 let response = ui
                     .scope(|ui| {
                         ui.horizontal(|ui| {
-                            ui.colored_label(color(&said.track), &said.track);
+                            let (glyph, _) =
+                                ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                            track_icon(&said.track)(ui.painter(), glyph, color(&said.track));
                             ui.label(ui::small(times::seconds(said.unix_ms)));
                         });
                         let mut text = egui::RichText::new(printable(&said.text));
@@ -1304,6 +1305,14 @@ fn side(open: &mut Open, view: &mut View, day: &Day, ui: &mut Ui) {
     }
     if let Some(at) = to {
         seek(open, view, at);
+    }
+}
+
+/// What stands for a track: the microphone, or what came out of the speakers.
+fn track_icon(track: &str) -> crate::chrome::Draw {
+    match track {
+        "microphone" => crate::chrome::microphone,
+        _ => crate::chrome::speaker,
     }
 }
 
