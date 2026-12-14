@@ -136,6 +136,9 @@ pub struct SearchState {
     pub range: Range,
     pub from: String,
     pub to: String,
+    /// Times of those days: without them, the days are whole.
+    pub from_time: String,
+    pub to_time: String,
     /// Only this time, from and to, instead of the range: a scene.
     pub within: Option<(u64, u64)>,
     /// What was last asked for.
@@ -152,6 +155,8 @@ impl Default for SearchState {
             range: Range::All,
             from: String::new(),
             to: String::new(),
+            from_time: String::new(),
+            to_time: String::new(),
             within: None,
             sent: None,
             id: 0,
@@ -233,11 +238,14 @@ impl SearchState {
                 (first.map_or(0, start), 0)
             }
             Range::Custom => (
-                self.from.trim().parse().map_or(0, start),
-                self.to
-                    .trim()
-                    .parse()
-                    .map_or(0, |d: Date| times::bounds(d).1),
+                self.from.trim().parse().map_or(0, |d| {
+                    times::typed(&self.from_time).map_or(start(d), |t| times::at(d, t))
+                }),
+                // Up to the end of the day, or of the minute.
+                self.to.trim().parse().map_or(0, |d| {
+                    times::typed(&self.to_time)
+                        .map_or(times::bounds(d).1, |t| times::at(d, t) + 60_000)
+                }),
             ),
         };
         Filter { from, to }
@@ -246,7 +254,10 @@ impl SearchState {
     /// Whether a scene is in the time asked for: whole days need no check.
     pub fn keeps(&self, scene: &Scene) -> bool {
         match self.range {
-            Range::Minutes(_) => scene.end > self.filter().from,
+            Range::Minutes(_) | Range::Custom => {
+                let Filter { from, to } = self.filter();
+                scene.end > from && (to == 0 || scene.start < to)
+            }
             _ => true,
         }
     }
@@ -1255,9 +1266,19 @@ fn options(open: &mut Open, ui: &Ui, field: Rect, toggle: Option<&egui::Response
                             (Edge::From, "From", "2026-12-01"),
                             (Edge::To, "To", "2026-12-31"),
                         ] {
-                            let text = match edge {
-                                Edge::From => &mut search.from,
-                                Edge::To => &mut search.to,
+                            let (text, time, time_hint, time_help) = match edge {
+                                Edge::From => (
+                                    &mut search.from,
+                                    &mut search.from_time,
+                                    "00:00",
+                                    "Hours:minutes. Empty: from the start of the day",
+                                ),
+                                Edge::To => (
+                                    &mut search.to,
+                                    &mut search.to_time,
+                                    "23:59",
+                                    "Hours:minutes. Empty: to the end of the day",
+                                ),
                             };
                             let typed = text.trim().parse::<Date>().ok();
                             let wrong = !text.trim().is_empty() && typed.is_none();
@@ -1282,6 +1303,17 @@ fn options(open: &mut Open, ui: &Ui, field: Rect, toggle: Option<&egui::Response
                                 } else if pick.clicked() {
                                     *calendar = None;
                                 }
+                                let wrong = !time.trim().is_empty() && times::typed(time).is_none();
+                                let mut edit = egui::TextEdit::singleline(time)
+                                    .hint_text(time_hint)
+                                    .desired_width(50.0);
+                                if wrong {
+                                    edit = edit.text_color(Color32::LIGHT_RED);
+                                }
+                                // A time is of a day: that one first.
+                                ui.add_enabled(typed.is_some(), edit)
+                                    .on_hover_text(time_help)
+                                    .on_disabled_hover_text("Pick the day first");
                             });
                         }
                     }
@@ -1324,6 +1356,8 @@ fn options(open: &mut Open, ui: &Ui, field: Rect, toggle: Option<&egui::Response
                             open.search.range = Range::All;
                             open.search.from.clear();
                             open.search.to.clear();
+                            open.search.from_time.clear();
+                            open.search.to_time.clear();
                             open.calendar = None;
                         }
                         // What it would share opens in place of the options.
@@ -1465,4 +1499,34 @@ pub fn fit(size: egui::Vec2, within: Rect) -> Rect {
 
 pub fn small(text: impl Into<String>) -> RichText {
     RichText::new(text).small().weak()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn between_days_and_times() {
+        let day: Date = "2026-12-01".parse().unwrap();
+        let (start, end) = times::bounds(day);
+        let mut search = SearchState {
+            range: Range::Custom,
+            from: day.to_string(),
+            to: day.to_string(),
+            ..SearchState::default()
+        };
+        let asked = |s: &SearchState| (s.filter().from, s.filter().to);
+        assert_eq!(asked(&search), (start, end));
+        search.from_time = "9:30".into();
+        search.to_time = "18:00".into();
+        let at = |text| times::at(day, times::typed(text).unwrap());
+        // The last minute is included.
+        assert_eq!(asked(&search), (at("9:30"), at("18:01")));
+        search.to_time = "23:59".into();
+        assert_eq!(asked(&search).1, end);
+        // Not a time, or of no day: as if it were not there.
+        search.from_time = "9:".into();
+        search.to.clear();
+        assert_eq!(asked(&search), (start, 0));
+    }
 }

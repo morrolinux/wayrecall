@@ -1,6 +1,6 @@
 //! Local time.
 
-use jiff::civil::Date;
+use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 
@@ -38,6 +38,24 @@ pub fn bounds(date: Date) -> (u64, u64) {
     (at(date), at(next))
 }
 
+/// A time of day as typed: 9, 9:30 or 09:30.
+pub fn typed(text: &str) -> Option<Time> {
+    let text = text.trim();
+    let (hour, minute) = text.split_once(':').unwrap_or((text, "0"));
+    let number = |s: &str| {
+        let digits = (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| s.parse().ok()).flatten()
+    };
+    Time::new(number(hour)?, number(minute)?, 0, 0).ok()
+}
+
+/// When it is that time of that day.
+pub fn at(date: Date, time: Time) -> u64 {
+    date.to_datetime(time)
+        .to_zoned(TimeZone::system())
+        .map_or(0, |z| z.timestamp().as_millisecond().max(0) as u64)
+}
+
 /// Local dates that a UTC day (YYYY-MM-DD) touches.
 pub fn dates(utc_day: &str) -> Vec<Date> {
     let Ok(day) = utc_day.parse::<Date>() else {
@@ -54,4 +72,20 @@ pub fn dates(utc_day: &str) -> Vec<Date> {
 
 pub fn now_ms() -> u64 {
     Timestamp::now().as_millisecond().max(0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_as_typed() {
+        let time = |h, m| Time::new(h, m, 0, 0).ok();
+        assert_eq!(typed("9"), time(9, 0));
+        assert_eq!(typed(" 9:05 "), time(9, 5));
+        assert_eq!(typed("23:59"), time(23, 59));
+        for wrong in ["", ":", "9:", "24:00", "12:60", "+9:00", "009:00", "ab"] {
+            assert_eq!(typed(wrong), None, "{wrong}");
+        }
+    }
 }

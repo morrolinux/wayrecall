@@ -83,6 +83,10 @@ click 995 20; click 804 127; key Escape; sleep 2; shot 15b-week; over 15-all 15b
 part 15-all 15b-week 500 40 1100 66; check $? "and what they take, under the search"
 click 995 20; click 835 101; key Escape; sleep 2; shot 15d-minutes; over 15b-week 15d-minutes 0.01; check $? "the last 30 minutes: nothing recorded then"
 click 995 20; click 740 101; key Escape; sleep 2; shot 15c-all; part 15-all 15c-all 500 40 1100 66; [ $? = 1 ]; check $? "any time again: all of them"
+day=$(date -u -d yesterday +%F)
+click 995 20; click 740 153; click 760 187; typed "$day"; click 760 213; typed "$day"; key Escape; sleep 2; shot 15e-day; over 15c-all 15e-day 0.01; check $? "between: one whole day"
+click 995 20; click 886 187; typed "9:30"; click 886 213; typed "10:00"; shot 15f-typed; key Escape; sleep 2; shot 15g-times; over 15e-day 15g-times 0.01; check $? "between two times of it: fewer scenes"
+click 995 20; click 915 252; key Escape; sleep 2; shot 15h-reset; part 15-all 15h-reset 500 40 1100 66; [ $? = 1 ]; check $? "reset: all of them"
 sleep 65; at 500 500; sleep 1; shot 14-relocked; over 01-locked 14-relocked 0.02; [ $? = 1 ]; check $? "locked again after a minute without use"
 kill -0 $p; check $? "still running"
 grep -i -E 'panic|error' "$work/log" | head; ! grep -qi panic "$work/log"; check $? "no panic"
