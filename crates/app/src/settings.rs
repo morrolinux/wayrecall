@@ -10,6 +10,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, RichText, Ui};
+use wayrecall_core::control::{Paths, State, Status};
 use wayrecall_core::pack::Level;
 use wayrecall_core::retention::Retention;
 use wayrecall_core::settings::{AudioSource, Codec, Settings, INTERVAL};
@@ -47,6 +48,8 @@ struct Service {
     model: Option<bool>,
     /// The screens connected now.
     screens: Vec<Probed>,
+    /// What the recorder says, if it runs.
+    recording: Option<Status>,
 }
 
 /// A screen connected now, as the recorder finds it.
@@ -103,8 +106,14 @@ pub struct Panel {
     problem: Option<String>,
     service: Service,
     looking: Option<Pending<Service>>,
-    /// What is being done to the service, and then how it went.
-    doing: Option<(String, Pending<Result<(), String>>)>,
+    /// What is being done to the service, and then how it went: what the
+    /// recorder said, if anything.
+    doing: Option<(String, Pending<Result<String, String>>)>,
+    /// Where the recorder answers.
+    control: Option<Paths>,
+    /// The minutes offered, as typed.
+    pause_text: String,
+    forget_text: String,
     said: Option<String>,
     /// Screens seen in the archive, if it is open.
     seen: Vec<String>,
@@ -151,7 +160,11 @@ impl Panel {
             (here, here + estimate::in_bucket(&measuring_store))
         }));
         let keys = crate::keys::KeysTab::new(ctx, store.clone());
+        let control = Paths::of(&store).ok();
         let mut panel = Self {
+            control,
+            pause_text: listed(&settings.pause_minutes),
+            forget_text: listed(&settings.forget_minutes),
             tab: Tab::Recorder,
             store,
             archive,
@@ -180,7 +193,10 @@ impl Panel {
 
     fn look(&mut self, ctx: &egui::Context) {
         let recorder = self.recorder.clone();
-        self.looking = Some(later(ctx, move || look(recorder.as_deref())));
+        let control = self.control.clone();
+        self.looking = Some(later(ctx, move || {
+            look(recorder.as_deref(), control.as_ref())
+        }));
     }
 
     pub fn prefs(&self) -> &Prefs {
@@ -234,7 +250,8 @@ impl Panel {
         if let Some((what, pending)) = &self.doing {
             if let Some(done) = take(&Some(pending.clone())) {
                 self.said = Some(match done {
-                    Ok(()) => format!("{what}: done"),
+                    Ok(said) if !said.is_empty() => said,
+                    Ok(_) => format!("{what}: done"),
                     Err(e) => format!("{what}: {e}"),
                 });
                 self.doing = None;
@@ -284,7 +301,7 @@ impl Panel {
             }
             ui.horizontal(|ui| {
                 let recording = self.recording_changed();
-                let changed = recording || self.mcp.changed();
+                let changed = recording || self.mcp.changed() || self.minutes_changed();
                 let note = if recording && self.service.active {
                     "Saving starts the recorder again with them."
                 } else if recording {
@@ -313,7 +330,9 @@ impl Panel {
             if let Some(recorder) = self.recorder.clone() {
                 let archive = self.archive.clone();
                 let args = vec!["service".to_owned(), "install".to_owned()];
-                let pending = later(ctx, move || wayrecall(&recorder, &archive, &args));
+                let pending = later(ctx, move || {
+                    wayrecall(&recorder, &archive, &args).map(|()| String::new())
+                });
                 self.said = None;
                 self.doing = Some((
                     "Installing the recording service again, with network".into(),
@@ -328,9 +347,20 @@ impl Panel {
         open
     }
 
-    /// Whether what the recorder reads changed: MCP settings are not its.
+    /// Whether what the recorder reads when it starts changed: MCP settings
+    /// are not its, and the minutes offered are read when the menu opens.
     fn recording_changed(&self) -> bool {
-        self.settings != self.saved || self.retention != self.kept || self.storage.changed()
+        let mut offered = self.settings.clone();
+        offered.pause_minutes.clone_from(&self.saved.pause_minutes);
+        offered
+            .forget_minutes
+            .clone_from(&self.saved.forget_minutes);
+        offered != self.saved || self.retention != self.kept || self.storage.changed()
+    }
+
+    fn minutes_changed(&self) -> bool {
+        self.settings.pause_minutes != self.saved.pause_minutes
+            || self.settings.forget_minutes != self.saved.forget_minutes
     }
 
     /// Whether all went well.
@@ -384,6 +414,11 @@ impl Panel {
                 ui.label("Service");
                 ui.colored_label(color, state);
                 ui.end_row();
+                if s.recording.is_some() || s.active {
+                    ui.label("Now");
+                    ui.label(describe(s.recording));
+                    ui.end_row();
+                }
                 if s.installed {
                     ui.label("At login");
                     ui.label(if s.enabled {
@@ -417,6 +452,7 @@ impl Panel {
         ui.add_space(14.0);
         let busy = self.doing.is_some();
         let mut asked = None;
+        let mut asked_for: Option<(String, Vec<String>)> = None;
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!busy && self.recorder.is_some(), |ui| {
                 if !s.installed {
@@ -448,13 +484,103 @@ impl Panel {
             "Installed, it records from every login, as these settings say. When it starts, \
              the desktop may ask whether the screens can be shared. Removing it keeps the archive.",
         );
+        ui.add_space(14.0);
+        self.pause_and_forget(ui, &mut asked_for);
+        let asked = asked
+            .map(|(what, args): (&str, Vec<&str>)| {
+                (
+                    what.to_owned(),
+                    args.into_iter().map(str::to_owned).collect(),
+                )
+            })
+            .or(asked_for);
         if let (Some((what, args)), Some(recorder)) = (asked, self.recorder.clone()) {
             let archive = self.archive.clone();
-            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
-            let pending = later(ui.ctx(), move || wayrecall(&recorder, &archive, &args));
+            let pending = later(ui.ctx(), move || says(&recorder, &archive, &args));
             self.said = None;
-            self.doing = Some((what.to_owned(), pending));
+            self.doing = Some((what, pending));
         }
+    }
+
+    /// As in the tray: at once, also while the recorder is stopped.
+    fn pause_and_forget(&mut self, ui: &mut Ui, asked: &mut Option<(String, Vec<String>)>) {
+        let paused = self
+            .service
+            .recording
+            .is_some_and(|r| r.state == State::Paused);
+        let ready = self.doing.is_none() && self.recorder.is_some();
+        ui.add_enabled_ui(ready, |ui| {
+            ui.horizontal(|ui| {
+                let pause = if paused {
+                    "Pause instead"
+                } else {
+                    "Pause recording"
+                };
+                ui.menu_button(pause, |ui| {
+                    for m in &self.saved.pause_minutes {
+                        if ui.button(format!("For {}", minutes(*m))).clicked() {
+                            *asked = Some(("Pausing".into(), vec!["pause".into(), m.to_string()]));
+                        }
+                    }
+                    if ui.button("Until resumed").clicked() {
+                        *asked = Some(("Pausing".into(), vec!["pause".into()]));
+                    }
+                });
+                if paused && ui.button("Resume recording").clicked() {
+                    *asked = Some(("Resuming".into(), vec!["resume".into()]));
+                }
+                ui.menu_button("Forget", |ui| {
+                    for m in &self.saved.forget_minutes {
+                        let last = match m {
+                            1 => "The last minute".into(),
+                            60 => "The last hour".into(),
+                            m => format!("The last {}", minutes(*m)),
+                        };
+                        if ui.button(last).clicked() {
+                            *asked =
+                                Some(("Forgetting".into(), vec!["forget".into(), m.to_string()]));
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
+        egui::Grid::new("minutes")
+            .num_columns(2)
+            .spacing([18.0, 8.0])
+            .show(ui, |ui| {
+                for (label, text, minutes, longest) in [
+                    (
+                        "Minutes to pause",
+                        &mut self.pause_text,
+                        &mut self.settings.pause_minutes,
+                        wayrecall_core::control::LONGEST_PAUSE_MINUTES,
+                    ),
+                    (
+                        "Minutes to forget",
+                        &mut self.forget_text,
+                        &mut self.settings.forget_minutes,
+                        wayrecall_core::control::LONGEST_FORGET_MINUTES,
+                    ),
+                ] {
+                    ui.label(label);
+                    ui.vertical(|ui| {
+                        ui.add(egui::TextEdit::singleline(text).desired_width(160.0));
+                        match minutes_typed(text).and_then(|m| offered(m, longest)) {
+                            Ok(m) => *minutes = m,
+                            Err(e) => {
+                                ui.colored_label(ui.visuals().error_fg_color, e);
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        ui.weak(
+            "Also in the tray, where the desktop has one. Forgetting deletes whole time \
+             slots, so also some time before, and what is already in the bucket if its key \
+             allows. It cannot be undone.",
+        );
     }
 
     fn screens_tab(&mut self, ui: &mut Ui) {
@@ -839,7 +965,7 @@ pub(crate) fn recorder() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn look(recorder: Option<&Path>) -> Service {
+fn look(recorder: Option<&Path>, control: Option<&Paths>) -> Service {
     let ask = |what: &str| {
         Command::new("systemctl")
             .args(["--user", what, UNIT])
@@ -875,6 +1001,15 @@ fn look(recorder: Option<&Path>) -> Service {
         network: families.contains("AF_INET"),
         model,
         screens,
+        // Not running, a pause still holds for when it starts.
+        recording: control.and_then(|c| {
+            c.ask().ok().flatten().or_else(|| {
+                c.pause_now(crate::times::now_ms()).map(|p| Status {
+                    state: State::Paused,
+                    until_ms: p.until_ms,
+                })
+            })
+        }),
     }
 }
 
@@ -928,6 +1063,82 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// The recorder's own command, on this archive: the last line it printed.
+fn says(recorder: &Path, archive: &Path, args: &[String]) -> Result<String, String> {
+    let out = Command::new(recorder)
+        .arg("--archive")
+        .arg(archive)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{}: {e}", recorder.display()))?;
+    if out.status.success() {
+        let said = String::from_utf8_lossy(&out.stdout);
+        return Ok(said.lines().last().unwrap_or_default().trim().to_owned());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    Err(said.lines().last().unwrap_or("failed").trim().to_owned())
+}
+
+/// "5, 30, 60"
+fn listed(minutes: &[u32]) -> String {
+    minutes
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Minutes as typed, checked as the settings check them.
+fn minutes_typed(text: &str) -> Result<Vec<u32>, String> {
+    text.split([',', ' '])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            w.parse::<u32>()
+                .map_err(|_| format!("\u{201c}{w}\u{201d} is not minutes"))
+        })
+        .collect()
+}
+
+/// Up to five, each once, shortest first.
+fn offered(mut minutes: Vec<u32>, longest: u32) -> Result<Vec<u32>, String> {
+    minutes.sort_unstable();
+    minutes.dedup();
+    if minutes.is_empty() || minutes.len() > wayrecall_core::settings::OFFERED {
+        return Err(format!(
+            "1 to {} choices",
+            wayrecall_core::settings::OFFERED
+        ));
+    }
+    if minutes.iter().any(|m| !(1..=longest).contains(m)) {
+        return Err(format!("from 1 to {longest} minutes"));
+    }
+    Ok(minutes)
+}
+
+/// "5 minutes", "1 hour".
+fn minutes(m: u32) -> String {
+    match m {
+        1 => "1 minute".into(),
+        60 => "1 hour".into(),
+        m if m % 60 == 0 => format!("{} hours", m / 60),
+        m => format!("{m} minutes"),
+    }
+}
+
+fn describe(status: Option<Status>) -> String {
+    let Some(status) = status else {
+        return "Not running".into();
+    };
+    match (status.state, status.until_ms) {
+        (State::Recording, _) => "Recording".into(),
+        (State::Paused, Some(ms)) => format!("Paused until {}", crate::times::clock(ms)),
+        (State::Paused, None) => "Paused until resumed".into(),
+        (State::Locked, _) => "Paused while the screen is locked".into(),
+        (State::Full, _) => "Paused until the bucket takes what waits".into(),
+    }
+}
+
 /// The recorder's own command, on this archive.
 pub(crate) fn wayrecall(recorder: &Path, archive: &Path, args: &[String]) -> Result<(), String> {
     let out = Command::new(recorder)
@@ -978,6 +1189,20 @@ pub fn gear(p: &egui::Painter, r: egui::Rect, c: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minutes_as_typed() {
+        let check = |text: &str| minutes_typed(text).and_then(|m| offered(m, 1440));
+        assert_eq!(check("5, 30, 60"), Ok(vec![5, 30, 60]));
+        assert_eq!(check("60 5,30 5"), Ok(vec![5, 30, 60]));
+        assert!(check("").is_err());
+        assert!(check("5, x").is_err());
+        assert!(check("0").is_err());
+        assert!(check("1441").is_err());
+        assert!(check("1 2 3 4 5 6").is_err());
+        assert_eq!(listed(&[5, 30]), "5, 30");
+        assert_eq!(minutes(120), "2 hours");
+    }
 
     #[test]
     fn reads_what_the_recorder_finds() {

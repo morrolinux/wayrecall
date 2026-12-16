@@ -42,7 +42,7 @@ wayrecall change-passphrase
 wayrecall key add NAME                  # a security key (YubiKey...) opens it too, with its PIN
 ```
 
-The recorder puts an icon in the tray, where the desktop has one (GNOME needs the AppIndicator extension), with the same: pause for the minutes chosen in `settings --pause-minutes` or until resumed, resume, forget the last minutes (`--forget-minutes`), open the app. `run --no-tray` leaves it out.
+The recorder puts an icon in the tray, where the desktop has one (GNOME needs the AppIndicator extension), with the same: pause for the minutes chosen in `settings --pause-minutes` or until resumed, resume, forget the last minutes (`--forget-minutes`), open the app. `run --no-tray` leaves it out. The app has them too, in Settings, Recorder, where the minutes offered are chosen.
 
 A pause takes effect within a second, also before the recorder starts, and lasts until its end, `resume`, or the next login. It is noted in the archive, as pauses while the screen is locked are. `status` says whether the recorder runs and until when it is paused.
 
