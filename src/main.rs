@@ -42,7 +42,7 @@ use rustix::process::{setrlimit, Resource, Rlimit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use wayrecall_audio::Piece;
-use wayrecall_core::control::{Paths, Pause, Status};
+use wayrecall_core::control::{Forgot, Paths, Pause, Status};
 use wayrecall_core::event::{self, Event, Reason, Screen};
 use wayrecall_core::pack::Level;
 use wayrecall_core::record::Info;
@@ -104,6 +104,13 @@ enum Command {
     },
     /// Record again after `pause`.
     Resume,
+    /// Delete what was recorded in the last minutes, in whole time slots:
+    /// also some time before. Packs already sent are deleted from the
+    /// bucket, if its key allows.
+    Forget {
+        #[arg(value_parser = clap::value_parser!(u32).range(1..=i64::from(wayrecall_core::control::LONGEST_FORGET_MINUTES)))]
+        minutes: u32,
+    },
     /// List what was recorded.
     List {
         #[command(flatten)]
@@ -293,6 +300,7 @@ fn command() -> Result<()> {
         Command::Status => archive::status(location).and_then(|()| control::status(location)),
         Command::Pause { minutes } => control::pause(location, minutes),
         Command::Resume => control::resume(location),
+        Command::Forget { minutes } => control::forget(location, minutes),
         Command::List { unlock, period } => archive::list(location, &unlock, &period),
         Command::Search { unlock, search } => archive::search(location, &unlock, &search),
         Command::Export {
@@ -344,7 +352,13 @@ struct ArchiveSink {
     screens: Vec<Screen>,
     screens_day: u64,
     next_screens: Instant,
+    /// Times forgotten lately: what was still in memory from then is not
+    /// kept. From and to, with when it was asked.
+    forgotten: Vec<(u64, u64, Instant)>,
 }
+
+/// How long what is in memory can be late: transcription waits the most.
+const LATE: Duration = Duration::from_secs(3 * 60 * 60);
 
 /// Longest side of a reduced picture, and its JPEG quality.
 const THIN_SIDE: u32 = 1280;
@@ -429,16 +443,25 @@ impl ArchiveSink {
 
     fn tick(&mut self) -> Result<()> {
         let now = now_ms()?;
+        self.forgotten
+            .retain(|(_, _, asked)| asked.elapsed() < LATE);
         if let Some(reading) = &self.reading {
             for page in reading.pages() {
-                store_text(&mut self.recorder, page)?;
+                if !self.was_forgotten(page.unix_ms, 0) {
+                    store_text(&mut self.recorder, page)?;
+                }
             }
         }
-        let sounds = self.audio.as_mut().map(Audio::sounds).unwrap_or_default();
+        let mut sounds = self.audio.as_mut().map(Audio::sounds).unwrap_or_default();
+        sounds.retain(|(_, piece)| !self.was_forgotten(piece.unix_ms, piece.ms));
         self.store_sounds(sounds)?;
         if let Some(listening) = &self.listening {
-            for said in listening.said() {
-                store_speech(&mut self.recorder, said)?;
+            for mut said in listening.said() {
+                said.said
+                    .retain(|u| !self.was_forgotten(u.unix_ms, u64::from(u.ms)));
+                if !said.said.is_empty() {
+                    store_speech(&mut self.recorder, said)?;
+                }
             }
         }
         self.recorder.tick(now)?;
@@ -515,6 +538,36 @@ impl ArchiveSink {
         if !std::mem::replace(&mut self.paused, true) {
             self.note(&Event::Paused(reason));
         }
+    }
+
+    /// Whether what lasted from then that long touches a time forgotten.
+    fn was_forgotten(&self, unix_ms: u64, ms: u64) -> bool {
+        self.forgotten
+            .iter()
+            .any(|(from, to, _)| unix_ms <= *to && unix_ms + ms >= *from)
+    }
+
+    /// Deletes what was recorded since then, also what is still in memory.
+    fn forget(&mut self, from_ms: u64, now_ms: u64) -> Result<Forgot> {
+        let forgot = self.recorder.forget(from_ms, now_ms)?;
+        self.forgotten
+            .push((forgot.from_ms, forgot.to_ms, Instant::now()));
+        // The next pictures are kept whole: what they would refer to is gone.
+        if let Some(full) = &mut self.full {
+            full.reset();
+        }
+        self.thin.reset();
+        if let Some(video) = &mut self.video {
+            video.keep_only(&std::collections::HashSet::new());
+        }
+        // Noted again from now on.
+        self.screens.clear();
+        self.next_screens = Instant::now();
+        self.note(&Event::Forgotten {
+            from_ms: forgot.from_ms,
+            to_ms: forgot.to_ms,
+        });
+        Ok(forgot)
     }
 
     /// What waits for the bucket has reached its limit.
@@ -693,6 +746,7 @@ impl Sink {
             screens: Vec::new(),
             screens_day: 0,
             next_screens: Instant::now(),
+            forgotten: Vec::new(),
         })))
     }
 
@@ -750,6 +804,17 @@ impl Sink {
         matches!(self, Self::Archive(archive) if archive.full())
     }
 
+    fn forget(&mut self, minutes: u32) -> Result<Forgot, String> {
+        let Self::Archive(archive) = self else {
+            return Err("nothing is kept".into());
+        };
+        let now = now_ms().map_err(|e| format!("{e:#}"))?;
+        let from = now.saturating_sub(u64::from(minutes) * 60_000);
+        let forgot = archive.forget(from, now).map_err(|e| format!("{e:#}"))?;
+        eprintln!("{}", control::forgotten(&forgot));
+        Ok(forgot)
+    }
+
     fn tick(&mut self) -> Result<()> {
         match self {
             Self::Archive(archive) => archive.tick(),
@@ -791,6 +856,8 @@ struct Stop {
     sender: mpsc::Sender<control::Wake>,
     /// Answered once the pause is looked at again.
     asked: Vec<mpsc::Sender<Status>>,
+    /// Done before anything else.
+    forget: Vec<(u32, mpsc::Sender<Result<Forgot, String>>)>,
 }
 
 impl Stop {
@@ -810,6 +877,7 @@ impl Stop {
             wake,
             sender,
             asked: Vec::new(),
+            forget: Vec::new(),
         })
     }
 
@@ -822,6 +890,10 @@ impl Stop {
             Ok(control::Wake::Signal) => true,
             Ok(control::Wake::Asked(answer)) => {
                 self.asked.push(answer);
+                false
+            }
+            Ok(control::Wake::Forget(minutes, answer)) => {
+                self.forget.push((minutes, answer));
                 false
             }
             Err(_) => false,
@@ -960,6 +1032,9 @@ fn capture_loop(
     let mut next = Instant::now();
     let mut full = false;
     loop {
+        for (minutes, answer) in std::mem::take(&mut stop.forget) {
+            let _ = answer.send(sink.forget(minutes));
+        }
         sink.tick()?;
         if sink.full() != full {
             full = !full;

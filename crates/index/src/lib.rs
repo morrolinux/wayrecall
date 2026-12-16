@@ -126,7 +126,9 @@ impl Index {
 
     /// Adds what is new in the archive. `since` is the retention: older packs
     /// are not worth adding.
+    /// What was forgotten goes first.
     pub fn update(&mut self, reader: &Reader, since: u64) -> Result<(Update, Vec<Problem>)> {
+        self.forget(&reader.forgotten()?)?;
         let (mut update, mut problems) = (Update::default(), Vec::new());
         let first_day = wayrecall_core::time::day(since);
         let mut packs = reader.text_packs();
@@ -211,26 +213,40 @@ impl Index {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM spans WHERE last < ?1", [before])?;
         tx.execute("UPDATE spans SET first = ?1 WHERE first < ?1", [before])?;
-        {
-            let mut gone = tx.prepare(
-                "SELECT id, text FROM lines
-                 WHERE NOT EXISTS (SELECT 1 FROM spans WHERE line = lines.id)",
-            )?;
-            let mut rows = gone.query([])?;
-            let mut forgotten = Vec::new();
-            while let Some(row) = rows.next()? {
-                forgotten.push((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
-            }
-            for (id, text) in forgotten {
-                tx.execute(
-                    "INSERT INTO words (words, rowid, text) VALUES ('delete', ?1, ?2)",
-                    params![id, text],
-                )?;
-                tx.execute("DELETE FROM lines WHERE id = ?1", [id])?;
-            }
-        }
+        drop_unseen(&tx)?;
         let day = wayrecall_core::time::day(u64::try_from(before)?);
         tx.execute("DELETE FROM packs WHERE day < ?1", [day])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drops what was seen within these times, from and to included: what
+    /// was seen also before or after stays, for that time only. Doing it
+    /// again changes nothing.
+    pub fn forget(&mut self, spans: &[[u64; 2]]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for [from, to] in spans {
+            let (from, to) = (i64::try_from(*from)?, i64::try_from(*to)?);
+            // Seen before and after: two spans.
+            tx.execute(
+                "INSERT INTO spans (line, screen, first, last)
+                 SELECT line, screen, ?2 + 1, last FROM spans WHERE first < ?1 AND last > ?2",
+                [from, to],
+            )?;
+            tx.execute(
+                "UPDATE spans SET last = ?1 - 1 WHERE first < ?1 AND last >= ?1",
+                [from],
+            )?;
+            tx.execute(
+                "UPDATE spans SET first = ?2 + 1 WHERE first >= ?1 AND first <= ?2 AND last > ?2",
+                [from, to],
+            )?;
+            tx.execute(
+                "DELETE FROM spans WHERE first >= ?1 AND last <= ?2",
+                [from, to],
+            )?;
+        }
+        drop_unseen(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -375,4 +391,25 @@ fn line_id(tx: &Transaction, text: &str) -> Result<i64> {
     tx.prepare_cached("INSERT INTO words (rowid, text) VALUES (?1, ?2)")?
         .execute(params![id, text])?;
     Ok(id)
+}
+
+/// Lines no span refers to any more, out of the full-text index too.
+fn drop_unseen(tx: &Transaction) -> Result<()> {
+    let mut gone = tx.prepare(
+        "SELECT id, text FROM lines
+         WHERE NOT EXISTS (SELECT 1 FROM spans WHERE line = lines.id)",
+    )?;
+    let mut rows = gone.query([])?;
+    let mut forgotten = Vec::new();
+    while let Some(row) = rows.next()? {
+        forgotten.push((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
+    }
+    for (id, text) in forgotten {
+        tx.execute(
+            "INSERT INTO words (words, rowid, text) VALUES ('delete', ?1, ?2)",
+            params![id, text],
+        )?;
+        tx.execute("DELETE FROM lines WHERE id = ?1", [id])?;
+    }
+    Ok(())
 }

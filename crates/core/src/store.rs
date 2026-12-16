@@ -10,9 +10,10 @@ use std::time::SystemTime;
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::account::{Account, Credentials, SealedAccount};
+use crate::control::{Forgot, LONGEST_FORGET_MINUTES};
 use crate::device::{Certificate, Device, DevicePublic, DeviceReader, SealedReadKey};
 use crate::epoch::{Epoch, EpochReader};
 use crate::manifest::{self, Entry, Log};
@@ -482,6 +483,27 @@ fn oldest(level: Level, now: u64, slot_ms: u64) -> u64 {
     }
 }
 
+/// A pack written lately, and the times it may hold: the manifest and the
+/// pack say only the day. Kept here only, as long as can be forgotten.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recent {
+    pack: Id,
+    /// Start of its time slot: no record is older.
+    from_ms: u64,
+    /// Its latest record, once closed. Absent while open, and in one left
+    /// open by a crash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest_ms: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recents {
+    v: u32,
+    packs: Vec<Recent>,
+}
+
 /// Writes the archive. Holds no key that can read it.
 pub struct Recorder {
     store: Store,
@@ -489,6 +511,8 @@ pub struct Recorder {
     log: Log,
     /// By level and time slot.
     open: HashMap<(Level, u64), Writer>,
+    /// Packs opened lately, oldest first.
+    recent: Vec<Recent>,
     epoch: Option<Epoch>,
     slot_ms: u64,
     // Released when dropped.
@@ -513,8 +537,13 @@ impl Recorder {
         );
         let log = Log::open(&store.log_path(&device.public().id), device.public())?;
         let slot_ms = store.settings()?.slot_ms();
+        let recent = match read_json::<Recents>(&store.path("recent.json")) {
+            Ok(recents) if recents.v == crate::VERSION => recents.packs,
+            _ => Vec::new(),
+        };
         let mut recorder = Self {
             slot_ms,
+            recent,
             store,
             device,
             log,
@@ -598,10 +627,15 @@ impl Recorder {
         if !self.open.contains_key(&(level, slot)) {
             let epoch = self.epoch_for(&time::month(now))?;
             let dir = self.store.path("open");
-            self.open.insert(
-                (level, slot),
-                Writer::create_in(&dir, &epoch, level, now, slot_ms)?,
-            );
+            let writer = Writer::create_in(&dir, &epoch, level, now, slot_ms)?;
+            // Before any record: one left by a crash is known as well.
+            self.recent.push(Recent {
+                pack: writer.head().pack,
+                from_ms: writer.slot_start_ms(),
+                newest_ms: None,
+            });
+            self.save_recent(now)?;
+            self.open.insert((level, slot), writer);
         }
         let writer = self.open.get_mut(&(level, slot)).context("no open pack")?;
         writer.append(info, data)
@@ -660,10 +694,103 @@ impl Recorder {
         let Some(writer) = self.open.remove(&key) else {
             return Ok(());
         };
-        let to = self.store.pack_path(&writer.head().pack);
+        let (pack, newest) = (writer.head().pack, writer.newest_ms());
+        let to = self.store.pack_path(&pack);
         // On failure the file stays where it is, for the next start to repair.
         let closed = writer.close(&to)?;
-        self.log.append(&self.device, &closed)
+        self.log.append(&self.device, &closed)?;
+        if let Some(newest) = newest {
+            if let Some(recent) = self.recent.iter_mut().find(|r| r.pack == pack) {
+                recent.newest_ms = Some(newest);
+            }
+            self.save_recent(newest)?;
+        }
+        Ok(())
+    }
+
+    /// The latest record a pack may hold.
+    fn newest(&self, recent: &Recent) -> u64 {
+        recent
+            .newest_ms
+            .unwrap_or(recent.from_ms + self.slot_ms + TEXT_GRACE_MS)
+    }
+
+    /// Drops what is too old to be forgotten.
+    fn save_recent(&mut self, now_ms: u64) -> Result<()> {
+        let oldest = now_ms.saturating_sub(u64::from(LONGEST_FORGET_MINUTES) * 60_000);
+        let recent: Vec<Recent> = self
+            .recent
+            .iter()
+            .filter(|r| self.newest(r) >= oldest)
+            .cloned()
+            .collect();
+        self.recent = recent;
+        write_json(
+            &self.store.path("recent.json"),
+            &Recents {
+                v: crate::VERSION,
+                packs: self.recent.clone(),
+            },
+        )
+    }
+
+    /// Deletes every pack that may hold a record from `from_ms` on, those
+    /// being written too: whole time slots, so also some time before.
+    /// Says from when nothing is left.
+    pub fn forget(&mut self, from_ms: u64, now_ms: u64) -> Result<Forgot> {
+        let open: Vec<(Level, u64)> = self
+            .open
+            .iter()
+            .filter(|(_, w)| w.newest_ms().is_none_or(|n| n >= from_ms))
+            .map(|(key, _)| *key)
+            .collect();
+        let open_packs: BTreeSet<Id> = self.open.values().map(|w| w.head().pack).collect();
+        let closed: Vec<Recent> = self
+            .recent
+            .iter()
+            .filter(|r| !open_packs.contains(&r.pack) && self.newest(r) >= from_ms)
+            .cloned()
+            .collect();
+        let start = open
+            .iter()
+            .filter_map(|key| self.open.get(key).map(Writer::slot_start_ms))
+            .chain(closed.iter().map(|r| r.from_ms))
+            .fold(from_ms, u64::min);
+        let listed: Vec<Id> = closed
+            .iter()
+            .map(|r| r.pack)
+            .filter(|p| self.log.contains(p))
+            .collect();
+        // First, so that a crash in between does not look like damage.
+        let mut expired = self.store.expired()?;
+        expired.forget(listed.iter().copied(), Some([start, now_ms]));
+        write_json(&self.store.path("expired.json"), &expired)?;
+        let mut gone: BTreeSet<Id> = closed.iter().map(|r| r.pack).collect();
+        let mut deleted = 0;
+        for key in open {
+            if let Some(writer) = self.open.remove(&key) {
+                gone.insert(writer.head().pack);
+                writer.discard()?;
+                deleted += 1;
+            }
+        }
+        for pack in &listed {
+            match fs::remove_file(self.store.pack_path(pack)) {
+                // Sent to the bucket, or past its retention.
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context("deleting a pack"),
+                Ok(()) => {}
+            }
+            deleted += 1;
+        }
+        sync_dir(&self.store.path("packs"))?;
+        self.recent.retain(|r| !gone.contains(&r.pack));
+        self.save_recent(now_ms)?;
+        Ok(Forgot {
+            from_ms: start,
+            to_ms: now_ms,
+            packs: deleted,
+        })
     }
 }
 
@@ -867,6 +994,11 @@ impl Reader {
             "the bucket sent another size"
         );
         Ok(bytes)
+    }
+
+    /// Times forgotten by the user, oldest first.
+    pub fn forgotten(&self) -> Result<Vec<[u64; 2]>> {
+        Ok(self.store.expired()?.spans().to_vec())
     }
 
     /// Takes in what was recorded since.

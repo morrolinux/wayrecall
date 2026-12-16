@@ -1,13 +1,13 @@
 //! How long each level is kept. Deleting needs no reading key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::Entry;
 use crate::pack::Level;
-use crate::{check_version, time, VERSION};
+use crate::{check_version, time, Id, VERSION};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -86,18 +86,49 @@ impl Retention {
 }
 
 /// What has been deleted on purpose, so that it is not reported missing, even
-/// if the retention is made longer later.
+/// if the retention is made longer later: by the retention, or forgotten.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expired {
     before: BTreeMap<Level, String>,
+    /// Packs forgotten by the user.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    forgotten: BTreeSet<Id>,
+    /// The times they held, from and to in Unix milliseconds: also what the
+    /// search index must drop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spans: Vec<[u64; 2]>,
 }
 
 impl Expired {
     pub fn covers(&self, entry: &Entry) -> bool {
-        self.before
-            .get(&entry.level)
-            .is_some_and(|day| entry.day < *day)
+        self.forgotten.contains(&entry.pack)
+            || self
+                .before
+                .get(&entry.level)
+                .is_some_and(|day| entry.day < *day)
+    }
+
+    /// Packs forgotten, whatever their day.
+    pub fn forgotten(&self) -> &BTreeSet<Id> {
+        &self.forgotten
+    }
+
+    /// Times forgotten, oldest first.
+    pub fn spans(&self) -> &[[u64; 2]] {
+        &self.spans
+    }
+
+    /// Notes packs forgotten, and the time they held.
+    pub(crate) fn forget(&mut self, packs: impl IntoIterator<Item = Id>, span: Option<[u64; 2]>) {
+        self.forgotten.extend(packs);
+        // One within another adds nothing.
+        if let Some(span) =
+            span.filter(|[from, to]| !self.spans.iter().any(|[f, t]| f <= from && to <= t))
+        {
+            self.spans.push(span);
+            self.spans.sort_unstable();
+        }
     }
 
     /// Packs of this level from before the day were deleted.

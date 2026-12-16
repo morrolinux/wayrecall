@@ -513,3 +513,80 @@ fn a_reader_takes_in_what_is_new() {
         .join()
         .unwrap();
 }
+
+const MIN: u64 = 60_000;
+
+#[test]
+fn forgetting_takes_whole_slots() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    add(&mut r, T + MIN, "kept");
+    add(&mut r, T + 7 * MIN, "closed, forgotten");
+    // Text waits a minute after its slot.
+    r.tick(T + 11 * MIN).unwrap();
+    add(&mut r, T + 11 * MIN, "open, forgotten");
+    let forgot = r.forget(T + 6 * MIN, T + 12 * MIN).unwrap();
+    // From the start of the slot of 10:05.
+    assert_eq!(
+        (forgot.from_ms, forgot.to_ms, forgot.packs),
+        (T + 5 * MIN, T + 12 * MIN, 2)
+    );
+    // Asked again, nothing more goes.
+    assert_eq!(r.forget(T + 6 * MIN, T + 12 * MIN).unwrap().packs, 0);
+    add(&mut r, T + 13 * MIN, "after");
+    r.finish().unwrap();
+    assert_eq!(case.texts(), vec!["kept", "after"]);
+    // Deleted on purpose: not damage.
+    let store = case.store();
+    assert!(store.verify().unwrap().is_empty());
+    let expired = store.expired().unwrap();
+    assert_eq!(
+        expired.forgotten().len(),
+        1,
+        "the open one was never listed"
+    );
+    assert_eq!(expired.spans(), [[T + 5 * MIN, T + 12 * MIN]]);
+    assert!(list(&case.base.join("open")).is_empty());
+    // The retention keeps what was forgotten.
+    case.recorder().expire(T + 12 * MIN).unwrap();
+    let after = case.store().expired().unwrap();
+    assert_eq!(
+        (after.forgotten(), after.spans()),
+        (expired.forgotten(), expired.spans())
+    );
+}
+
+#[test]
+fn forgetting_works_after_a_restart_and_a_crash() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    add(&mut r, T + MIN, "closed");
+    r.finish().unwrap();
+    let mut r = case.recorder();
+    add(&mut r, T + 2 * MIN, "left open by a crash");
+    drop(r);
+    // Repaired when opened, its time unknown: up to the end of its slot.
+    let mut r = case.recorder();
+    assert_eq!(r.forget(T + 4 * MIN, T + 5 * MIN).unwrap().packs, 1);
+    assert_eq!(r.forget(T + MIN, T + 5 * MIN).unwrap().packs, 1);
+    r.finish().unwrap();
+    assert!(case.texts().is_empty());
+    assert!(case.packs().is_empty());
+    assert!(case.store().verify().unwrap().is_empty());
+}
+
+#[test]
+fn only_the_last_day_can_be_forgotten() {
+    let case = Case::new();
+    let mut r = case.recorder();
+    add(&mut r, T, "old");
+    r.finish().unwrap();
+    let mut r = case.recorder();
+    add(&mut r, T + 2 * DAY, "new");
+    r.finish().unwrap();
+    let mut r = case.recorder();
+    // Asked for everything: only what is known as recent goes.
+    assert_eq!(r.forget(0, T + 2 * DAY + MIN).unwrap().packs, 1);
+    r.finish().unwrap();
+    assert_eq!(case.texts(), vec!["old"]);
+}

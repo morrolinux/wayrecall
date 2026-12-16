@@ -18,10 +18,14 @@ use serde::{Deserialize, Serialize};
 use crate::store::write_private;
 use crate::{check_version, VERSION};
 
-/// The only request: the answer is a [`Status`], as a JSON line.
+/// A request: the answer is a [`Status`], as a JSON line.
 pub const ASK_STATUS: &str = "status";
+/// A request, followed by minutes: the answer is a [`Forgot`], or an error.
+pub const ASK_FORGET: &str = "forget";
 /// Longest pause with an end, in minutes.
 pub const LONGEST_PAUSE_MINUTES: u32 = 24 * 60;
+/// How far back can be forgotten, in minutes.
+pub const LONGEST_FORGET_MINUTES: u32 = 24 * 60;
 /// How long an answer is waited for: the recorder answers between captures.
 const ANSWER_TIME: Duration = Duration::from_secs(10);
 
@@ -109,6 +113,27 @@ impl Paths {
 
     /// How the recorder is; `None` if it is not running.
     pub fn ask(&self) -> Result<Option<Status>> {
+        let Some(line) = self.request(ASK_STATUS)? else {
+            return Ok(None);
+        };
+        let status = serde_json::from_str(&line).context("what the recorder answered")?;
+        Ok(Some(status))
+    }
+
+    /// Has the recorder forget the last minutes; `None` if it is not
+    /// running.
+    pub fn forget(&self, minutes: u32) -> Result<Option<Forgot>> {
+        let Some(line) = self.request(&format!("{ASK_FORGET} {minutes}"))? else {
+            return Ok(None);
+        };
+        if let Ok(Failed { error }) = serde_json::from_str(&line) {
+            anyhow::bail!("{error}");
+        }
+        let forgot = serde_json::from_str(&line).context("what the recorder answered")?;
+        Ok(Some(forgot))
+    }
+
+    fn request(&self, line: &str) -> Result<Option<String>> {
         let mut stream = match UnixStream::connect(&self.socket) {
             Ok(stream) => stream,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
@@ -117,14 +142,32 @@ impl Paths {
             Err(e) => return Err(e).context("talking to the recorder"),
         };
         stream.set_read_timeout(Some(ANSWER_TIME))?;
-        stream.write_all(format!("{ASK_STATUS}\n").as_bytes())?;
-        let mut line = String::new();
+        stream.write_all(format!("{line}\n").as_bytes())?;
+        let mut answer = String::new();
         BufReader::new(stream)
-            .read_line(&mut line)
+            .read_line(&mut answer)
             .context("the recorder did not answer")?;
-        let status = serde_json::from_str(&line).context("what the recorder answered")?;
-        Ok(Some(status))
+        anyhow::ensure!(!answer.is_empty(), "the recorder did not answer");
+        Ok(Some(answer))
     }
+}
+
+/// What forgetting deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forgot {
+    /// Nothing is left from here: the start of the oldest time slot deleted,
+    /// so possibly earlier than asked.
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub packs: usize,
+}
+
+/// What the recorder answers when a request failed.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Failed {
+    pub error: String,
 }
 
 /// Recording stops until the end, or until resumed.

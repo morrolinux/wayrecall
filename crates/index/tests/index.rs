@@ -249,6 +249,41 @@ fn expired_text_is_really_gone() {
     assert!(find(&index, "vecchissimo").is_empty());
 }
 
+#[test]
+fn forgotten_text_is_really_gone() {
+    let mut case = Case::new();
+    for i in 0..=20 {
+        case.page("A", T + i * MIN, &["sempre"]);
+    }
+    case.page("A", T + 8 * MIN, &["sempre", "segreto dimenticato"]);
+    case.said("mic", T + 9 * MIN, 2000, "parola dimenticata");
+    let (mut index, _) = case.index();
+    let span = [T + 5 * MIN, T + 10 * MIN - 1];
+    index.forget(&[span]).unwrap();
+    index.forget(&[span]).unwrap();
+    // What was there before and after stays, up to the time forgotten: it
+    // was still there then.
+    assert_eq!(
+        times(&find(&index, "sempre")),
+        [(10 * MIN, 20 * MIN), (0, 5 * MIN - 1)]
+    );
+    assert!(find(&index, "segreto").is_empty() && find(&index, "parola").is_empty());
+    drop(index);
+    let dump = decrypted(&case);
+    assert!(!contains(&dump, b"segreto dimenticato") && !contains(&dump, b"parola dimenticata"));
+
+    // Forgotten by the recorder: the index learns it when brought up to date.
+    let mut recorder = Recorder::open(case.store()).unwrap().0;
+    let forgot = recorder.forget(T + 16 * MIN, T + 21 * MIN).unwrap();
+    assert_eq!(forgot.from_ms, T + 15 * MIN);
+    recorder.finish().unwrap();
+    let (index, _) = case.index();
+    assert_eq!(
+        times(&find(&index, "sempre")),
+        [(10 * MIN, 15 * MIN - 1), (0, 5 * MIN - 1)]
+    );
+}
+
 fn contains(bytes: &[u8], what: &[u8]) -> bool {
     bytes.windows(what.len()).any(|w| w == what)
 }

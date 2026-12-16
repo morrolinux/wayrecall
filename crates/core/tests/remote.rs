@@ -325,6 +325,32 @@ fn the_retention_deletes_in_the_bucket_too() {
 }
 
 #[test]
+fn what_is_forgotten_goes_from_the_bucket_too() {
+    let case = Case::new();
+    case.record(T, 3);
+    assert_eq!(case.step().packs, 3);
+    let mut r = Recorder::open(case.store()).unwrap().0;
+    add(&mut r, Level::Text, T + 3 * SLOT, "not sent yet");
+    r.tick(T + 5 * SLOT).unwrap();
+    // The last sent and the one not sent yet.
+    let forgot = r.forget(T + 2 * SLOT, T + 5 * SLOT).unwrap();
+    assert_eq!(forgot.packs, 2);
+    drop(r);
+    let progress = case.step();
+    assert_eq!(
+        (progress.packs, progress.deleted, progress.done),
+        (0, 1, true)
+    );
+    assert_eq!(case.bucket.keys("packs/").len(), 2);
+    assert_eq!(case.texts(&case.reader(true)), vec!["text 0", "text 1"]);
+    assert!(case.store().verify().unwrap().is_empty());
+    // Once.
+    assert_eq!(case.step().deleted, 0);
+    let (packs, _) = remote::in_bucket(&case.store()).unwrap();
+    assert_eq!(packs, 2);
+}
+
+#[test]
 fn what_the_bucket_changes_is_refused() {
     let case = Case::new();
     case.record(T, 2);

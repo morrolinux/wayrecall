@@ -19,6 +19,11 @@ pub enum Event {
     Resumed,
     /// The screens, from now on.
     Screens(Vec<Screen>),
+    /// What was recorded between these times was deleted on purpose.
+    Forgotten {
+        from_ms: u64,
+        to_ms: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +76,10 @@ mod tests {
             Event::Started,
             Event::Paused(Reason::Locked),
             Event::Paused(Reason::Manual),
+            Event::Forgotten {
+                from_ms: 1,
+                to_ms: 2,
+            },
             Event::Screens(vec![Screen {
                 name: "DP-1".into(),
                 place: [-1920, 0, 1920, 1080],

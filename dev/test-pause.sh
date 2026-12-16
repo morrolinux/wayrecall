@@ -50,4 +50,21 @@ kill $rec; wait $rec
 
 unlock export --out "$work/x" >/dev/null 2>&1; check $? "export"
 [ "$(grep -l '"manual"' "$work"/x/*.json | wc -l)" -ge 2 ]; check $? "the pauses are noted"
+
+# Forgetting: all recorded so far is within the last minutes.
+full() { unlock list --level full --from 2020-01-01 --to 2099-01-01 2>/dev/null | grep -c HEADLESS; }
+: >"$work/log"; start; answers; sleep 2
+"$bin" forget 10 >"$work/said" 2>&1; check $? "forget while recording ($(cat "$work/said"))"
+grep -q 'forgot what was recorded from' "$work/said" && grep -q 'forgot what was recorded' "$work/log"; check $? "it says what"
+n=$(shots); sleep 2; [ "$(shots)" -gt "$n" ]; check $? "records on"
+kill $rec; wait $rec; after=$(( $(shots) - n ))
+[ "$(full)" = "$after" ]; check $? "only what came after is left ($(full) of $after)"
+"$bin" verify >"$work/said" 2>&1; check $? "verify: nothing missing"
+rm -rf "$work/x"; unlock export --out "$work/x" >"$work/said" 2>&1; check $? "export decodes what is left"
+[ "$(ls "$work"/x/*-full.png | wc -l)" = "$after" ]; check $? "every picture after it"
+grep -l '"forgotten"' "$work"/x/*.json >/dev/null; check $? "forgetting is noted"
+"$bin" forget 0 >/dev/null 2>&1; [ $? = 2 ]; check $? "forget 0 refused"
+"$bin" forget 10 >"$work/said" 2>&1 && grep -q 'forgot' "$work/said"; check $? "forget with no recorder"
+[ "$(full)" = 0 ] && "$bin" verify >/dev/null 2>&1; check $? "nothing left, nothing missing"
+"$bin" status | grep -q 'expired'; check $? "status still reads"
 echo "failures: $fails"; kill $(jobs -p) 2>/dev/null; exit $((fails>0))

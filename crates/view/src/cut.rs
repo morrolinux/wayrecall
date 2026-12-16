@@ -232,7 +232,11 @@ fn stretches(day: &Day, params: &Params) -> Vec<(u64, u64)> {
     let mut screens = None;
     for (at, event) in &day.events {
         match event {
-            Event::Started | Event::Paused(_) | Event::Stopped | Event::Resumed => ends.push(*at),
+            Event::Started
+            | Event::Paused(_)
+            | Event::Stopped
+            | Event::Resumed
+            | Event::Forgotten { .. } => ends.push(*at),
             Event::Screens(now) => {
                 if screens.as_ref().is_some_and(|before| before != now) {
                     ends.push(*at);

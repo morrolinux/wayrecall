@@ -10,7 +10,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use wayrecall_core::control::{Paths, Pause, State, Status, ASK_STATUS};
+use wayrecall_core::control::{
+    Failed, Forgot, Paths, Pause, State, Status, ASK_FORGET, ASK_STATUS, LONGEST_FORGET_MINUTES,
+};
+use wayrecall_core::store::Recorder;
 
 use crate::archive::Location;
 
@@ -20,6 +23,8 @@ pub enum Wake {
     Signal,
     /// Asked how it is: answered once the pause is looked at.
     Asked(mpsc::Sender<Status>),
+    /// Asked to forget the last minutes.
+    Forget(u32, mpsc::Sender<Result<Forgot, String>>),
 }
 
 /// How long a client waits for an answer, and may stay silent.
@@ -67,17 +72,39 @@ fn connection(stream: UnixStream, wake: &mpsc::Sender<Wake>) {
         let Ok(line) = line else {
             return;
         };
-        let answer = if line.trim() == ASK_STATUS {
-            let (tx, rx) = mpsc::channel();
-            if wake.send(Wake::Asked(tx)).is_err() {
-                return;
+        let failed = |error: &str| {
+            serde_json::to_string(&Failed {
+                error: error.to_owned(),
+            })
+            .unwrap_or_default()
+        };
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let answer = match words.as_slice() {
+            [ASK_STATUS] => {
+                let (tx, rx) = mpsc::channel();
+                if wake.send(Wake::Asked(tx)).is_err() {
+                    return;
+                }
+                let Ok(status) = rx.recv_timeout(CLIENT_TIME) else {
+                    return;
+                };
+                serde_json::to_string(&status).unwrap_or_default()
             }
-            let Ok(status) = rx.recv_timeout(CLIENT_TIME) else {
-                return;
-            };
-            serde_json::to_string(&status).unwrap_or_default()
-        } else {
-            r#"{"error":"unknown request"}"#.to_owned()
+            [ASK_FORGET, minutes] => match minutes.parse::<u32>() {
+                Ok(m) if (1..=LONGEST_FORGET_MINUTES).contains(&m) => {
+                    let (tx, rx) = mpsc::channel();
+                    if wake.send(Wake::Forget(m, tx)).is_err() {
+                        return;
+                    }
+                    match rx.recv_timeout(CLIENT_TIME) {
+                        Ok(Ok(forgot)) => serde_json::to_string(&forgot).unwrap_or_default(),
+                        Ok(Err(e)) => failed(&e),
+                        Err(_) => return,
+                    }
+                }
+                _ => failed(&format!("minutes from 1 to {LONGEST_FORGET_MINUTES}")),
+            },
+            _ => failed("unknown request"),
         };
         if writeln!(out, "{answer}").is_err() {
             return;
@@ -110,6 +137,36 @@ pub fn resume(location: &Location) -> Result<()> {
         Err(e) => println!("not paused; the recorder did not confirm it: {e:#}"),
     }
     Ok(())
+}
+
+/// Deletes what was recorded in the last minutes: by the recorder if it
+/// runs, as it holds some in memory, or else here.
+pub fn forget(location: &Location, minutes: u32) -> Result<()> {
+    let store = location.open()?;
+    let paths = Paths::of(&store)?;
+    let forgot = match paths.forget(minutes)? {
+        Some(forgot) => forgot,
+        None => {
+            let (mut recorder, _) =
+                Recorder::open(store).context("the archive is in use, and no recorder answers")?;
+            let now = crate::now_ms()?;
+            let forgot = recorder.forget(now.saturating_sub(u64::from(minutes) * 60_000), now)?;
+            recorder.finish()?;
+            forgot
+        }
+    };
+    println!("{}", forgotten(&forgot));
+    Ok(())
+}
+
+/// What `forget` says, also in the notification.
+pub fn forgotten(forgot: &Forgot) -> String {
+    format!(
+        "forgot what was recorded from {} to {} ({} packs, whole time slots)",
+        stamp(forgot.from_ms),
+        stamp(forgot.to_ms),
+        forgot.packs
+    )
 }
 
 /// For `status`.

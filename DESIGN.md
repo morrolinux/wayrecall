@@ -160,7 +160,7 @@ cattura → deduplicazione → OCR / trascrizione → cifratura → pacchetto �
 
 - Testo in chiaro solo in RAM: core dump disattivati, temporanei mai su disco. Lo swap non cifrato resta un rischio da segnalare all'avvio.
 - L'audio viene cifrato subito, in pezzi Ogg Opus fino a 30 secondi. Se la trascrizione resta indietro, i pezzi in attesa stanno in RAM, compressi, fino a 2 ore; oltre si saltano i più vecchi (restano salvati, senza testo). L'app potrà completare le trascrizioni mancanti dopo lo sblocco.
-- **Dimentica gli ultimi minuti**: il daemon può cancellare senza chiavi i pacchetti non ancora caricati. Il ritardo di caricamento è configurabile, predefinito 0: si carica appena la fascia si chiude. Dopo il caricamento serve una cancellazione su S3, se le credenziali la permettono, e uno storage ostile potrebbe ignorarla.
+- **Dimentica gli ultimi minuti**: il daemon può cancellare senza chiavi i pacchetti non ancora caricati. Fatto per fasce intere, fino a 24 ore: manifest e pacchetti dicono solo il giorno, quindi i minuti di ogni pacchetto recente sono annotati solo sul PC (`recent.json`). Il ritardo di caricamento è configurabile, predefinito 0: si carica appena la fascia si chiude. Dopo il caricamento serve una cancellazione su S3, se le credenziali la permettono, e uno storage ostile potrebbe ignorarla.
 - Pausa manuale, esclusione di app e indicatore.
 
 ## 7. Programmi

@@ -32,6 +32,7 @@ wayrecall run                           # every 5 seconds, until Ctrl+C
 wayrecall status                        # no passphrase needed
 wayrecall pause [MINUTES]               # record nothing for a while, or until resume
 wayrecall resume
+wayrecall forget MINUTES                # delete the last minutes, up to a day
 wayrecall search WORDS [--export DIR]   # when the words were on screen, and the pictures
 wayrecall list                          # today; --from / --to for other periods
 wayrecall export --out DIR              # plain files, delete them when done
@@ -42,6 +43,8 @@ wayrecall key add NAME                  # a security key (YubiKey...) opens it t
 ```
 
 A pause takes effect within a second, also before the recorder starts, and lasts until its end, `resume`, or the next login. It is noted in the archive, as pauses while the screen is locked are. `status` says whether the recorder runs and until when it is paused.
+
+`forget` deletes whole time slots (5 minutes unless changed), so also some time before: it says from when. The recorder cannot read what it wrote, so it deletes packs, those being written too, and drops what it still holds in memory (text not read yet, audio, what is said). The packs already in the bucket are deleted there, if the key to write may delete: a bucket that ignores it keeps them. The search index drops that time when next brought up to date. Which packs hold which minutes is known only here, for a day, in `recent.json`: neither the packs nor the manifest say more than the day.
 
 Text is read on the PC, from every full picture stored, by a background thread at the lowest priority (`--no-ocr` turns it off). Passwords and messages on the screen are read too, and text is kept 90 days against 5 for pictures: use `wayrecall retention --text DAYS`. Reading adds about 160 MB of memory and is limited to 40% of one core on average; when a screen changes faster, some pictures are not read. The search index is encrypted and can be deleted at any time.
 

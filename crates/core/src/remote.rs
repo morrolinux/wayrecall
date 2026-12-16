@@ -329,7 +329,7 @@ impl Uploader {
         sent?;
         listed?;
         self.merge()?;
-        progress.deleted = self.delete_expired()?;
+        progress.deleted = self.delete_expired()? + self.delete_forgotten()?;
         progress.done = self.state.sent == self.log.entries.len() as u64;
         Ok(progress)
     }
@@ -404,6 +404,10 @@ impl Uploader {
                 // Deleted here before it could be sent: by the retention, or
                 // on purpose.
                 if expired.covers(&entry) || !path.exists() {
+                    if expired.forgotten().contains(&entry.pack) {
+                        // Never in the bucket: nothing to delete there.
+                        self.state.deleted.forget([entry.pack], None);
+                    }
                     self.state.sent += 1;
                     moved = true;
                     continue;
@@ -436,8 +440,12 @@ impl Uploader {
                 );
                 self.bucket.put(&pack_key(&entry), &body)?;
                 // Sent, so the local copy goes; a crash before the state is
-                // saved finds it gone, and moves on.
-                fs::remove_file(&path)?;
+                // saved finds it gone, and moves on. Forgotten meanwhile, it is
+                // deleted from the bucket next.
+                match fs::remove_file(&path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    done => done?,
+                }
                 self.state.sent += 1;
                 self.state.last_ms = Some(unix_ms()?);
                 moved = true;
@@ -488,6 +496,28 @@ impl Uploader {
             self.bucket.delete(&manifest_key(&id, a, b))?;
         }
         Ok(())
+    }
+
+    /// What was forgotten here after it was sent goes from the bucket too;
+    /// what was not sent yet never will be.
+    fn delete_forgotten(&mut self) -> Result<usize> {
+        let expired = self.store.expired()?;
+        let sent = &self.log.entries[..self.state.sent as usize];
+        let mut deleted = 0;
+        for pack in expired.forgotten() {
+            if self.state.deleted.forgotten().contains(pack) {
+                continue;
+            }
+            let Some(entry) = sent.iter().find(|e| e.pack == *pack) else {
+                // Not reached yet: skipped when it is, as it is not here.
+                continue;
+            };
+            self.bucket.delete(&pack_key(entry))?;
+            self.state.deleted.forget([*pack], None);
+            self.save()?;
+            deleted += 1;
+        }
+        Ok(deleted)
     }
 
     /// What the retention deleted here goes from the bucket too.

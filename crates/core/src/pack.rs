@@ -124,6 +124,8 @@ pub struct Writer {
     slot_ms: u64,
     slot: u64,
     items: Vec<Item>,
+    /// Time of the latest record, if any.
+    newest_ms: Option<u64>,
     hasher: blake3::Hasher,
     end: u64,
     broken: bool,
@@ -200,6 +202,7 @@ impl Writer {
             slot_ms,
             slot: time::slot(unix_ms, slot_ms),
             items: Vec::new(),
+            newest_ms: None,
             hasher: {
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(&start);
@@ -212,6 +215,24 @@ impl Writer {
 
     pub fn head(&self) -> &Head {
         &self.head
+    }
+
+    /// When its time slot starts: no record is older.
+    pub fn slot_start_ms(&self) -> u64 {
+        self.slot * self.slot_ms
+    }
+
+    /// Time of the latest record, if any.
+    pub fn newest_ms(&self) -> Option<u64> {
+        self.newest_ms
+    }
+
+    /// Deletes the pack, never listed.
+    pub fn discard(self) -> Result<()> {
+        drop(self.file);
+        std::fs::remove_file(&self.path)
+            .with_context(|| format!("deleting {}", self.path.display()))?;
+        sync_dir(&self.path)
     }
 
     /// Whether a record taken at that time goes into this pack.
@@ -255,6 +276,7 @@ impl Writer {
             },
             info,
         });
+        self.newest_ms = self.newest_ms.max(Some(header.info.unix_ms));
         self.end += bytes.len() as u64;
         Ok(())
     }
