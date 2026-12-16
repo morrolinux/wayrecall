@@ -5,6 +5,7 @@
 
 pub mod account;
 mod bytes;
+pub mod control;
 mod crypt;
 pub mod device;
 pub mod epoch;

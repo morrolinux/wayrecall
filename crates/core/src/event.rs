@@ -27,6 +27,8 @@ pub enum Reason {
     Locked,
     /// What waits to be sent to the bucket reached its limit.
     Buffer,
+    /// Asked by the user.
+    Manual,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +70,7 @@ mod tests {
         for event in [
             Event::Started,
             Event::Paused(Reason::Locked),
+            Event::Paused(Reason::Manual),
             Event::Screens(vec![Screen {
                 name: "DP-1".into(),
                 place: [-1920, 0, 1920, 1080],

@@ -30,6 +30,8 @@ It puts both programs in `~/.local/bin` and the app in the menu; run it again to
 wayrecall init                          # once, in a terminal: shows passphrase and recovery key
 wayrecall run                           # every 5 seconds, until Ctrl+C
 wayrecall status                        # no passphrase needed
+wayrecall pause [MINUTES]               # record nothing for a while, or until resume
+wayrecall resume
 wayrecall search WORDS [--export DIR]   # when the words were on screen, and the pictures
 wayrecall list                          # today; --from / --to for other periods
 wayrecall export --out DIR              # plain files, delete them when done
@@ -38,6 +40,8 @@ wayrecall verify [--deep]               # --deep also decrypts everything
 wayrecall change-passphrase
 wayrecall key add NAME                  # a security key (YubiKey...) opens it too, with its PIN
 ```
+
+A pause takes effect within a second, also before the recorder starts, and lasts until its end, `resume`, or the next login. It is noted in the archive, as pauses while the screen is locked are. `status` says whether the recorder runs and until when it is paused.
 
 Text is read on the PC, from every full picture stored, by a background thread at the lowest priority (`--no-ocr` turns it off). Passwords and messages on the screen are read too, and text is kept 90 days against 5 for pictures: use `wayrecall retention --text DAYS`. Reading adds about 160 MB of memory and is limited to 40% of one core on average; when a screen changes faster, some pictures are not read. The search index is encrypted and can be deleted at any time.
 

@@ -104,9 +104,13 @@ impl Day {
                     });
                 }
             }
-            (Level::Text, event::MEDIA) => self
-                .events
-                .push((unix_ms, event::decode(&reader.read(found)?.data)?)),
+            // One this program does not know, from a newer recorder, only
+            // explains less.
+            (Level::Text, event::MEDIA) => {
+                if let Ok(event) = event::decode(&reader.read(found)?.data) {
+                    self.events.push((unix_ms, event));
+                }
+            }
             _ => {}
         }
         Ok(())

@@ -2,6 +2,7 @@ mod archive;
 mod audio;
 mod bench;
 mod capture;
+mod control;
 mod dedup;
 mod listening;
 mod lock;
@@ -33,6 +34,7 @@ use capture::pixels::RgbImage;
 use capture::wayland::Protocol;
 use capture::{BackendChoice, Final};
 use clap::{Args, Parser, Subcommand};
+use control::until;
 use dedup::{Dedup, Fingerprint};
 use listening::{Listening, Said};
 use reading::{Page, Reading};
@@ -40,6 +42,7 @@ use rustix::process::{setrlimit, Resource, Rlimit};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use wayrecall_audio::Piece;
+use wayrecall_core::control::{Paths, Pause, Status};
 use wayrecall_core::event::{self, Event, Reason, Screen};
 use wayrecall_core::pack::Level;
 use wayrecall_core::record::Info;
@@ -89,8 +92,18 @@ enum Command {
         #[command(flatten)]
         options: Options,
     },
-    /// What the archive holds, without unlocking it.
+    /// What the archive holds, without unlocking it, and whether it is
+    /// being recorded.
     Status,
+    /// Record nothing for some minutes, or until `resume`. Also before the
+    /// recorder starts; it lasts until the end, or the next login.
+    Pause {
+        /// Minutes; until `resume` if not given.
+        #[arg(value_parser = clap::value_parser!(u32).range(1..=i64::from(wayrecall_core::control::LONGEST_PAUSE_MINUTES)))]
+        minutes: Option<u32>,
+    },
+    /// Record again after `pause`.
+    Resume,
     /// List what was recorded.
     List {
         #[command(flatten)]
@@ -277,7 +290,9 @@ fn command() -> Result<()> {
             }
             run(location, options, interval, count)
         }
-        Command::Status => archive::status(location),
+        Command::Status => archive::status(location).and_then(|()| control::status(location)),
+        Command::Pause { minutes } => control::pause(location, minutes),
+        Command::Resume => control::resume(location),
         Command::List { unlock, period } => archive::list(location, &unlock, &period),
         Command::Search { unlock, search } => archive::search(location, &unlock, &search),
         Command::Export {
@@ -770,37 +785,63 @@ fn plain_swap() -> bool {
         })
 }
 
-/// Sleeps that end early when the process is asked to stop.
-struct Stop(mpsc::Receiver<i32>);
+/// Sleeps that end early when the process is asked to stop, or how it is.
+struct Stop {
+    wake: mpsc::Receiver<control::Wake>,
+    sender: mpsc::Sender<control::Wake>,
+    /// Answered once the pause is looked at again.
+    asked: Vec<mpsc::Sender<Status>>,
+}
 
 impl Stop {
     fn new() -> Result<Self> {
         let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
-        let (tx, rx) = mpsc::channel();
+        let (sender, wake) = mpsc::channel();
+        let tx = sender.clone();
         std::thread::spawn(move || {
             for (n, signal) in signals.forever().enumerate() {
                 // Asked twice: do not wait for anything.
-                if n > 0 || tx.send(signal).is_err() {
+                if n > 0 || tx.send(control::Wake::Signal).is_err() {
                     std::process::exit(128 + signal);
                 }
             }
         });
-        Ok(Self(rx))
+        Ok(Self {
+            wake,
+            sender,
+            asked: Vec::new(),
+        })
     }
 
-    /// Whether to stop.
-    fn sleep(&self, time: Duration) -> bool {
-        self.0.recv_timeout(time).is_ok()
+    /// Whether to stop. A question ends the wait too.
+    fn wait_until(&mut self, until: Instant) -> bool {
+        match self
+            .wake
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            Ok(control::Wake::Signal) => true,
+            Ok(control::Wake::Asked(answer)) => {
+                self.asked.push(answer);
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// Skips missed slots instead of firing a burst after a suspend.
-    fn wait_for_next(&self, next: &mut Instant, interval: Duration) -> bool {
+    fn wait_for_next(&mut self, next: &mut Instant, interval: Duration) -> bool {
         *next += interval;
         let now = Instant::now();
         if *next < now {
             *next = now;
         }
-        self.sleep(*next - now)
+        self.wait_until(*next)
+    }
+
+    fn answer(&mut self, status: Status) {
+        for asked in self.asked.drain(..) {
+            let _ = asked.send(status);
+        }
     }
 }
 
@@ -862,7 +903,12 @@ fn run(
     let interval = Duration::try_from_secs_f64(interval.unwrap_or(settings.interval_seconds))?;
     // Before asking for consent: a missing archive is found out first.
     let mut sink = Sink::open(location, &options)?;
-    let result = capture_loop(&mut sink, &options, interval, count);
+    // Only for the archive: what is not kept is not paused either.
+    let control = match &sink {
+        Sink::Archive(_) => Some(Paths::of(&location.open()?)?),
+        _ => None,
+    };
+    let result = capture_loop(&mut sink, &options, interval, count, control.as_ref());
     // Also after an error, such as sharing being stopped.
     sink.finish().and(result)
 }
@@ -872,21 +918,42 @@ fn capture_loop(
     options: &Options,
     interval: Duration,
     count: Option<u64>,
+    control: Option<&Paths>,
 ) -> Result<()> {
+    if let Some(pause) = control.and_then(|c| c.pause_now(now_ms().unwrap_or(0))) {
+        ensure!(
+            !interval.is_zero(),
+            "recording is paused {}",
+            until(pause.until_ms)
+        );
+    }
     let mut backend = capture::open(options.backend)?;
     eprintln!("backend: {}", backend.name());
     if !options.outputs.is_empty() {
         eprintln!("only these screens: {}", options.outputs.join(", "));
     }
     // Only now: while the dialog is open the default signal action is right.
-    let stop = Stop::new()?;
+    let mut stop = Stop::new()?;
+    // Not a reason to stop recording: only pausing from the desktop waits.
+    let _server =
+        control.filter(|_| !interval.is_zero()).and_then(|c| {
+            match control::Server::start(c, stop.sender.clone()) {
+                Ok(server) => Some(server),
+                Err(e) => {
+                    eprintln!("recording cannot be paused from the desktop: {e:#}");
+                    None
+                }
+            }
+        });
     let mut lock = lock::LockMonitor::new("it will be captured even then")?;
     sink.started();
     let verbose = options.verbose || interval.is_zero();
     if !verbose {
         eprintln!("recording; Ctrl+C to stop");
     }
-    let mut paused = false;
+    let mut paused = None;
+    // The user's pause seen last, to say when it ends by itself.
+    let mut manual = None;
     // Said once, not at every capture.
     let mut none = false;
     let mut round = 0;
@@ -905,35 +972,64 @@ fn capture_loop(
             }
         }
         let locked = lock.is_locked();
-        if locked || full {
+        let now = now_ms()?;
+        let pause = control.and_then(|c| c.pause_now(now));
+        if let (Some(end), None) = (manual.and_then(|p: Pause| p.until_ms), pause) {
+            // Not when resumed before.
+            if now >= end {
+                service::notify_text("Recording again: the pause is over.");
+            }
+        }
+        manual = pause;
+        stop.answer(Status::of(pause, locked, full));
+        let reason = if pause.is_some() {
+            Some(Reason::Manual)
+        } else if locked {
+            Some(Reason::Locked)
+        } else if full {
+            Some(Reason::Buffer)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             ensure!(
                 !interval.is_zero(),
                 "{}",
-                if locked {
-                    "the screen is locked"
-                } else {
-                    "the upload buffer is full"
+                match reason {
+                    Reason::Locked => "the screen is locked".to_owned(),
+                    Reason::Buffer => "the upload buffer is full".to_owned(),
+                    Reason::Manual => format!(
+                        "recording is paused {}",
+                        until(pause.and_then(|p| p.until_ms))
+                    ),
                 }
             );
-            if !paused {
-                if locked {
-                    eprintln!("screen locked, capture paused");
+            if paused != Some(reason) {
+                match reason {
+                    Reason::Locked => eprintln!("screen locked, capture paused"),
+                    Reason::Manual => {
+                        eprintln!("capture paused {}", until(pause.and_then(|p| p.until_ms)))
+                    }
+                    Reason::Buffer => {}
                 }
-                paused = true;
-                sink.paused(if locked {
-                    Reason::Locked
-                } else {
-                    Reason::Buffer
-                });
+                paused = Some(reason);
+                sink.paused(reason);
             }
             if stop.wait_for_next(&mut next, interval) {
                 return Ok(());
             }
             continue;
         }
-        if paused {
+        if paused.take().is_some() {
             eprintln!("capture resumed");
-            paused = false;
+            next = Instant::now();
+        }
+        // Woken early by a question: the capture keeps its time.
+        if next > Instant::now() + Duration::from_millis(50) {
+            if stop.wait_until(next) {
+                return Ok(());
+            }
+            continue;
         }
         sink.resumed();
         let started = Instant::now();
