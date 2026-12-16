@@ -130,6 +130,12 @@ pub struct SettingsChange {
     /// Write down what is said.
     #[arg(long, value_enum)]
     pub transcription: Option<OnOff>,
+    /// Minutes offered to pause recording, in the tray and the app.
+    #[arg(long, value_name = "MINUTES", value_delimiter = ',')]
+    pub pause_minutes: Vec<u32>,
+    /// Minutes offered to forget.
+    #[arg(long, value_name = "MINUTES", value_delimiter = ',')]
+    pub forget_minutes: Vec<u32>,
 }
 
 impl SettingsChange {
@@ -142,6 +148,8 @@ impl SettingsChange {
             || self.quality.is_some()
             || !self.audio.is_empty()
             || self.transcription.is_some()
+            || !self.pause_minutes.is_empty()
+            || !self.forget_minutes.is_empty()
     }
 
     /// Changes them; checked when written.
@@ -192,6 +200,12 @@ impl SettingsChange {
         if let Some(transcription) = self.transcription {
             settings.transcription = transcription == OnOff::On;
         }
+        if !self.pause_minutes.is_empty() {
+            settings.pause_minutes = self.pause_minutes.clone();
+        }
+        if !self.forget_minutes.is_empty() {
+            settings.forget_minutes = self.forget_minutes.clone();
+        }
         Ok(())
     }
 }
@@ -233,6 +247,9 @@ pub fn settings(location: &Location, change: &SettingsChange) -> Result<()> {
         println!("audio: {}", audio.join(","));
     }
     println!("transcription: {}", on(settings.transcription));
+    let minutes = |m: &[u32]| m.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    println!("pause minutes: {}", minutes(&settings.pause_minutes));
+    println!("forget minutes: {}", minutes(&settings.forget_minutes));
     if change.any() {
         println!("a running recorder uses them from its next start");
     }
