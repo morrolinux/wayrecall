@@ -31,6 +31,8 @@ wayrecall-fido = { path = "crates/fido" }
 wayrecall-storage = { path = "crates/storage" }
 wayrecall-video = { path = "crates/video" }
 zeroize = "1"
+# The tray: the same zbus as ashpd's, nothing more to build.
+zbus = { version = "6", default-features = false, features = ["tokio", "service", "proxy"] }
 # Only to download the speech model, when asked to.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 

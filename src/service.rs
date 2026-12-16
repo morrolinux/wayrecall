@@ -208,6 +208,11 @@ pub fn notify_audio(sources: &[Source]) {
     ));
 }
 
+/// Whether this runs as the service.
+pub fn in_service() -> bool {
+    std::env::var_os(MARK).is_some()
+}
+
 /// Something the user must know while recording goes on, or not.
 pub fn notify_text(body: &str) {
     notify(body);

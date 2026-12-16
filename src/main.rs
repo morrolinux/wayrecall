@@ -14,6 +14,7 @@ mod security_key;
 mod service;
 mod speech_model;
 mod storage;
+mod tray;
 mod upload;
 mod video;
 
@@ -242,6 +243,9 @@ struct Options {
     /// Store every picture, even when nothing changed.
     #[arg(long)]
     keep_all: bool,
+    /// No icon in the tray.
+    #[arg(long)]
+    no_tray: bool,
     /// How full pictures are stored: av1 or jpeg [default: as in
     /// `settings`, av1 unless changed].
     #[arg(long, value_parser = ["av1", "jpeg"])]
@@ -977,7 +981,10 @@ fn run(
     let mut sink = Sink::open(location, &options)?;
     // Only for the archive: what is not kept is not paused either.
     let control = match &sink {
-        Sink::Archive(_) => Some(Paths::of(&location.open()?)?),
+        Sink::Archive(_) => {
+            let store = location.open()?;
+            Some((Paths::of(&store)?, store))
+        }
         _ => None,
     };
     let result = capture_loop(&mut sink, &options, interval, count, control.as_ref());
@@ -990,8 +997,9 @@ fn capture_loop(
     options: &Options,
     interval: Duration,
     count: Option<u64>,
-    control: Option<&Paths>,
+    archive: Option<&(Paths, wayrecall_core::store::Store)>,
 ) -> Result<()> {
+    let control = archive.map(|(paths, _)| paths);
     if let Some(pause) = control.and_then(|c| c.pause_now(now_ms().unwrap_or(0))) {
         ensure!(
             !interval.is_zero(),
@@ -1017,6 +1025,9 @@ fn capture_loop(
                 }
             }
         });
+    let tray = archive
+        .filter(|_| !interval.is_zero() && !options.no_tray)
+        .map(|(paths, store)| tray::Tray::start(paths.clone(), store.clone(), stop.sender.clone()));
     let mut lock = lock::LockMonitor::new("it will be captured even then")?;
     sink.started();
     let verbose = options.verbose || interval.is_zero();
@@ -1056,7 +1067,11 @@ fn capture_loop(
             }
         }
         manual = pause;
-        stop.answer(Status::of(pause, locked, full));
+        let status = Status::of(pause, locked, full);
+        stop.answer(status);
+        if let Some(tray) = &tray {
+            tray.show(status);
+        }
         let reason = if pause.is_some() {
             Some(Reason::Manual)
         } else if locked {

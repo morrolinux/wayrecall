@@ -42,6 +42,8 @@ wayrecall change-passphrase
 wayrecall key add NAME                  # a security key (YubiKey...) opens it too, with its PIN
 ```
 
+The recorder puts an icon in the tray, where the desktop has one (GNOME needs the AppIndicator extension), with the same: pause for the minutes chosen in `settings --pause-minutes` or until resumed, resume, forget the last minutes (`--forget-minutes`), open the app. `run --no-tray` leaves it out.
+
 A pause takes effect within a second, also before the recorder starts, and lasts until its end, `resume`, or the next login. It is noted in the archive, as pauses while the screen is locked are. `status` says whether the recorder runs and until when it is paused.
 
 `forget` deletes whole time slots (5 minutes unless changed), so also some time before: it says from when. The recorder cannot read what it wrote, so it deletes packs, those being written too, and drops what it still holds in memory (text not read yet, audio, what is said). The packs already in the bucket are deleted there, if the key to write may delete: a bucket that ignores it keeps them. The search index drops that time when next brought up to date. Which packs hold which minutes is known only here, for a day, in `recent.json`: neither the packs nor the manifest say more than the day.

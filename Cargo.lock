@@ -5324,6 +5324,7 @@ dependencies = [
  "wayrecall-storage",
  "wayrecall-video",
  "wayrecall-view",
+ "zbus 6.6.0",
  "zeroize",
 ]
 
