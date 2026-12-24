@@ -3,6 +3,7 @@ name = "wayrecall-speech"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "GPL-3.0-or-later"
 description = "Finds speech in recorded sound and writes it down"
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "wayrecall-storage"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "GPL-3.0-or-later"
 description = "S3 client for the encrypted archive: holds no key that can read it"
 
 [dependencies]

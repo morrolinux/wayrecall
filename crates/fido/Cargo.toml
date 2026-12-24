@@ -3,6 +3,7 @@ name = "wayrecall-fido"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "GPL-3.0-or-later"
 description = "Security keys (FIDO2) through the system's libfido2, loaded when asked for"
 
 [dependencies]

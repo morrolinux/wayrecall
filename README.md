@@ -22,7 +22,13 @@ Releases have a tarball for x86_64 that runs on any distribution with glibc 2.39
 tar xf wayrecall-*-linux-x86_64.tar.gz && wayrecall-*-linux-x86_64/install.sh
 ```
 
-It puts both programs in `~/.local/bin` and the app in the menu; run it again to update. To build one: `podman build -t wayrecall-release dev/release && IMAGE=wayrecall-release dev/run dev/release/build.sh`.
+To check that a tarball was built by this repository's workflow, with GitHub's `gh`:
+
+```
+gh attestation verify wayrecall-*.tar.gz --repo morrolinux/wayrecall
+```
+
+`install.sh` puts both programs in `~/.local/bin` and the app in the menu; run it again to update. To build one: `podman build -t wayrecall-release dev/release && IMAGE=wayrecall-release dev/run dev/release/build.sh`.
 
 ## Use
 
@@ -179,3 +185,7 @@ The Sway test covers all eight output transforms on each backend. Scaling, hotpl
 - Screens added after a portal session starts are not picked up; a message says so.
 - Capture pauses while logind reports the session as locked (`LockedHint`). Where the lock screen does not set it, or without logind, the lock screen is captured too.
 - Portal streams are named by logical position; ambiguous ones become `stream-N`.
+
+## Licence
+
+GPL-3.0-or-later: see `LICENSE`. What the programs contain from others keeps its own licence; the texts are in `THIRD-PARTY-LICENSES.txt`, in every release, written by `dev/release/licenses.py`. The transcription model, downloaded apart, is NVIDIA Parakeet TDT 0.6b v3, CC-BY-4.0.

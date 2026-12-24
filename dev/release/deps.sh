@@ -7,7 +7,7 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
-  ca-certificates curl git file binutils xz-utils \
+  ca-certificates curl git file python3 binutils xz-utils \
   build-essential pkg-config cmake perl make clang libclang-dev nasm meson ninja-build \
   libpipewire-0.3-dev libasound2-dev libxkbcommon-dev libwayland-dev
 rm -rf /var/lib/apt/lists/*

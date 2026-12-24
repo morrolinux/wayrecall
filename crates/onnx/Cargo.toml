@@ -3,6 +3,7 @@ name = "wayrecall-onnx"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "GPL-3.0-or-later"
 description = "ONNX Runtime, set up the same way for text and speech"
 
 [dependencies]

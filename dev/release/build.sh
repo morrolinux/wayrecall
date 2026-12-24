@@ -55,7 +55,8 @@ for b in "${bins[@]}"; do
 done
 install -m 755 dev/release/install.sh "$stage/install.sh"
 install -m 644 dev/release/io.github.morrolinux.wayrecall.app.desktop "$stage/"
-install -m 644 README.md "$stage/"
+install -m 644 README.md LICENSE "$stage/"
+python3 dev/release/licenses.py "$stage/THIRD-PARTY-LICENSES.txt"
 tar -C "$root/dist" -czf "$root/dist/$name.tar.gz" "$name"
 (cd "$root/dist" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 echo "dist/$name.tar.gz"
