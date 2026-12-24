@@ -61,7 +61,7 @@ section { padding: 104px 0; }
 .btn.small { padding: 7px 14px; font-size: 14px; }
 .cta { display: flex; gap: 12px; flex-wrap: wrap; }
 
-.hero { padding: 92px 0 0; text-align: center; overflow: hidden; }
+.hero { padding: 92px 0 0; text-align: center; overflow: clip; }
 .hero .lede { margin: 0 auto; font-size: clamp(18px, 2vw, 21px); }
 .hero .cta { justify-content: center; margin: 34px 0 18px; }
 .fine { font-size: 14.5px; color: var(--dim); }
@@ -125,6 +125,30 @@ footer .wrap { display: flex; justify-content: space-between; gap: 24px; flex-wr
 footer p { margin: 8px 0 0; max-width: 520px; }
 footer nav { display: flex; gap: 20px; }
 
+/* Demos that follow the scroll. Without script, or with less motion, they are plain pictures. */
+.stage { position: relative; }
+.world { position: relative; transform-origin: 0 0; }
+.layer, .layer img, .cut { position: absolute; }
+.layer { inset: 0; } .layer img { inset: 0; width: 100%; }
+.cut { overflow: hidden; } .cut img { width: 100%; max-width: none; }
+.head-line { position: absolute; top: 89.6%; height: 8.6%; left: 4.44%; width: .19%; margin-left: -.095%; background: var(--amber); }
+.clock { position: absolute; left: .53%; top: 86.2%; width: 4.1%; height: 1.8%; background: #1b1b1b; color: #8c8c8c; font-family: var(--mono); line-height: 1.4; white-space: nowrap; text-align: left; }
+.card { position: absolute; background: #1b1b1b; }
+.mouse { position: absolute; width: 1.7%; aspect-ratio: 1; margin: -.85% 0 0 -.85%; border-radius: 50%; background: rgba(255,170,60,.85); box-shadow: 0 0 0 3px rgba(16,16,18,.6); }
+.story { list-style: none; margin: 0; padding: 0; display: grid; gap: 44px; }
+.story p { color: var(--muted); max-width: 860px; }
+.live .pin { position: sticky; top: var(--top, 78px); }
+.live .stage { margin-inline: auto; width: min(100%, var(--fit, 100%)); }
+.live .story { gap: 0; margin-bottom: 18px; }
+.live .story li { grid-area: 1 / 1; opacity: 0; transition: opacity .3s; }
+.live .story li.on { opacity: 1; }
+.live .story p { margin: 0; }
+.bars { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 0 0 16px; }
+.bars i { height: 3px; background: linear-gradient(var(--amber), var(--amber)) 0 / var(--f, 0%) 100% no-repeat var(--line); }
+.live .flow > * { opacity: .22; transition: opacity .3s; }
+.live .flow > .on { opacity: 1; }
+.untyped { opacity: 0; }
+
 .js .reveal { opacity: 0; transform: translateY(14px); transition: opacity .6s, transform .6s; }
 .js .reveal.in { opacity: 1; transform: none; }
 @media (max-width: 900px) {
@@ -137,6 +161,7 @@ footer nav { display: flex; gap: 20px; }
   table { min-width: 0; } thead { display: none; }
   tbody tr { display: grid; grid-template-columns: 1fr auto; padding: 14px 0; border-bottom: 1px solid var(--line); }
   tbody th, tbody td { width: auto; padding: 0; border: 0; } tbody td:last-child { grid-column: 1 / -1; margin-top: 4px; }
+  .live .stage { aspect-ratio: 1 / 1.05; }
   .wrap, .shot { padding-inline: 16px; } .hero { padding-top: 60px; } .notes { padding: 24px 20px; } }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .js .reveal { opacity: 1; transform: none; transition: none; } }
 </style>
@@ -170,11 +195,16 @@ footer nav { display: flex; gap: 20px; }
     <p class="fine">Open source, GPL-3.0. Early version, x86_64. The encryption has had no external review yet.</p>
   </div>
   <div class="lanes" id="lanes" aria-hidden="true"><div></div><div></div><div></div><b></b></div>
-  <div class="shot">
-    <figure>
-      <div class="frame"><img src="assets/scene.webp" width="1600" height="1000" alt="A scene in Wayrecall: an email and a video call side by side, with the words “delivery” and “Thursday” highlighted on the screen and in the transcript, above a timeline of screens, microphone and system audio"></div>
-      <figcaption>One search, two answers: the email that was open, and the sentence said in the call. All the pictures on this page show made-up data.</figcaption>
-    </figure>
+  <div class="track" id="hero-demo">
+    <div class="shot pin">
+      <figure>
+        <div class="frame stage"><div class="world">
+          <img src="assets/scene.webp" width="1600" height="1000" alt="A scene in Wayrecall: an email and a video call side by side, with the words “delivery” and “Thursday” highlighted on the screen and in the transcript, above a timeline of screens, microphone and system audio">
+          <i class="head-line"></i>
+        </div></div>
+        <figcaption>One search, two answers: the email that was open, and the sentence said in the call. All the pictures on this page show made-up data.</figcaption>
+      </figure>
+    </div>
   </div>
 </header>
 
@@ -201,24 +231,36 @@ footer nav { display: flex; gap: 20px; }
       <h2>Your day, cut into scenes</h2>
       <p class="lede" style="margin:0">Wayrecall notices when you move on to something else, and starts a new card there. You look through a handful of scenes a day instead of thousands of screenshots.</p>
     </div>
-    <figure class="reveal">
-      <div class="frame"><img src="assets/home.webp" width="1600" height="1000" loading="lazy" alt="The app's first page: days, each with its scenes as cards showing the screens side by side, the time and the length"></div>
-    </figure>
-    <figure class="reveal">
-      <div class="frame"><img src="assets/search.webp" width="1600" height="290" loading="lazy" alt="Results for “delivery thursday”: six scenes, each saying how many times the words were seen and heard"></div>
-      <figcaption>Each result says how often the words were seen and heard, and shows them in place.</figcaption>
-    </figure>
-    <div class="pair wide">
-      <div class="reveal">
-        <h3>Look closer</h3>
-        <p>Open a scene and the screens sit where they do on your desk. Click one to see it alone, zoom with the wheel, move through time by dragging the timeline or scrolling the text.</p>
-        <ul class="list">
-          <li><strong>The words are marked</strong> on the picture itself.</li>
-          <li><strong>All the text is there,</strong> next to the picture it was read from.</li>
-          <li><strong>Filter by time:</strong> the last hour, a day, or between two moments.</li>
-        </ul>
+    <div class="track" id="search-demo">
+      <div class="pin">
+        <ol class="story">
+          <li>
+            <h3>Every scene is a card</h3>
+            <p>The screens side by side, the time and the length. The cards with a waveform have sound.</p>
+            <div class="frame"><div class="world"><img src="assets/home.webp" width="1600" height="1000" loading="lazy" alt="The app’s first page: days, each with its scenes as cards showing the screens side by side, the time and the length"></div></div>
+          </li>
+          <li>
+            <h3>Type the words you remember</h3>
+            <p>Each result says how often they were seen and heard, and shows them in place.</p>
+            <div class="frame" style="aspect-ratio:16/3"><div class="world"><img src="assets/search.webp" width="1600" height="1000" loading="lazy" alt="Results for “delivery thursday”: six scenes, each saying how many times the words were seen and heard"></div></div>
+          </li>
+          <li>
+            <h3>Open a result, and the words are marked</h3>
+            <p>They are outlined on the picture itself. All the text read from it is there too, on the right.</p>
+            <div class="frame"><div class="world"><img src="assets/screen.webp" width="1600" height="1000" loading="lazy" alt="One screen alone: an email with the found words outlined, and its text listed on the right"></div></div>
+          </li>
+          <li>
+            <h3>See everything around it</h3>
+            <p>Go back to all the screens, where they sit on your desk: while the email was open, the same delivery came up in a call.</p>
+            <div class="frame"><div class="world"><img src="assets/scene.webp" width="1600" height="1000" loading="lazy" alt="The same moment with both screens: the email on the left, a video call on the right, and the transcript beside them"><i class="head-line"></i></div></div>
+          </li>
+        </ol>
       </div>
-      <div class="frame reveal"><img src="assets/screen.webp" width="1600" height="1000" loading="lazy" alt="One screen alone: an email with the found words outlined, and its text listed on the right"></div>
+    </div>
+    <div class="cols" style="margin-top:0">
+      <div class="reveal"><h3>Look closer</h3><p>Click a screen to see it alone, and zoom with the wheel.</p></div>
+      <div class="reveal"><h3>Move through time</h3><p>Drag the timeline, or scroll the text. The screens follow.</p></div>
+      <div class="reveal"><h3>Filter by time</h3><p>The last hour, a day, or between two moments.</p></div>
     </div>
   </div>
 </section>
@@ -249,7 +291,7 @@ footer nav { display: flex; gap: 20px; }
           <li><strong>A security key works too,</strong> such as a YubiKey, always with its PIN.</li>
         </ul>
       </div>
-      <div class="keys reveal">
+      <div class="keys">
         <div>
           <h3>To record</h3>
           <div class="flow"><span>screens, sound, text</span><em>→</em><span class="k">public key</span><em>→</em><span>archive</span></div>
@@ -290,7 +332,7 @@ footer nav { display: flex; gap: 20px; }
         <li><strong>Old things go by themselves.</strong> You choose how long pictures, sound and text stay, and see how much space that takes.</li>
       </ul>
     </div>
-    <div class="frame reveal"><img src="assets/keep.webp" width="614" height="396" loading="lazy" alt="Settings: full pictures 5 days, reduced pictures 90 days, audio 30 days, text 90 days, with the estimated space of each"></div>
+    <div class="frame" id="keep-demo"><img src="assets/keep.webp" width="614" height="396" loading="lazy" alt="Settings: full pictures 5 days, reduced pictures 90 days, audio 30 days, text 90 days, with the estimated space of each"></div>
   </div>
 </section>
 
@@ -305,7 +347,7 @@ footer nav { display: flex; gap: 20px; }
         <li><strong>Secrets are hidden.</strong> Passwords, tokens, cards and IBANs become <code>[password]</code> or <code>[token]</code>. It is not perfect: a password made of plain words can get through.</li>
       </ul>
     </div>
-<pre class="reveal"><span class="c"># tell the agent about Wayrecall, once</span>
+<pre><span class="c"># tell the agent about Wayrecall, once</span>
 <span class="p">$ </span>claude mcp add wayrecall -- \
     ~/.local/bin/wayrecall mcp
 
@@ -352,7 +394,7 @@ footer nav { display: flex; gap: 20px; }
         <a class="btn" href="https://github.com/morrolinux/wayrecall#readme">Read the manual</a>
       </div>
     </div>
-<pre class="reveal"><span class="c"># install, or update</span>
+<pre><span class="c"># install, or update</span>
 <span class="p">$ </span>tar xf wayrecall-*-linux-x86_64.tar.gz
 <span class="p">$ </span>wayrecall-*-linux-x86_64/install.sh
 
@@ -401,11 +443,227 @@ footer nav { display: flex; gap: 20px; }
     x += w + .3 + (rnd() < .15 ? 6 : rnd());
   }
   const all = document.querySelectorAll(".reveal");
-  if (!("IntersectionObserver" in window)) return all.forEach(n => n.classList.add("in"));
-  const io = new IntersectionObserver(es => es.forEach(e => {
-    if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); }
-  }), { rootMargin: "0px 0px -6% 0px" });
-  all.forEach(n => io.observe(n));
+  if (!("IntersectionObserver" in window)) all.forEach(n => n.classList.add("in"));
+  else {
+    const io = new IntersectionObserver(es => es.forEach(e => {
+      if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); }
+    }), { rootMargin: "0px 0px -6% 0px" });
+    all.forEach(n => io.observe(n));
+  }
+})();
+</script>
+<script>
+// The demos: real pictures of the app, driven by how far the page is scrolled.
+(() => {
+  if (!matchMedia("(prefers-reduced-motion: no-preference) and (min-height: 520px)").matches) return;
+  const $ = s => document.querySelector(s);
+  const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+  const span = (p, a, b) => clamp((p - a) / (b - a));
+  const ease = t => t * t * (3 - 2 * t);
+  const mix = (a, b, t) => a + (b - a) * t;
+  const root = document.documentElement;
+  root.classList.add("live");
+
+  // Everything inside a "world" is placed in the pixels of a 1600x1000 picture of the app.
+  const W = 1600, H = 1000;
+  const el = (cls, parent, box) => {
+    const n = document.createElement("div");
+    n.className = cls;
+    if (box) n.style.cssText = `left:${box[0] / W * 100}%;top:${box[1] / H * 100}%;width:${box[2] / W * 100}%;height:${box[3] / H * 100}%`;
+    parent.append(n);
+    return n;
+  };
+  // A window on one of `count` pictures, stacked in one file.
+  const strip = (parent, src, box, count) => {
+    const cut = el("cut", parent, box), img = new Image();
+    img.alt = ""; img.src = `assets/${src}.webp`;
+    cut.append(img);
+    let now = 0;
+    return { cut, show(i) { if (i !== now) img.style.transform = `translateY(${-100 / count * (now = i)}%)`; } };
+  };
+  // Points the view at a part of the world: [time, x, y, width, height] stops.
+  const camera = (stage, world, stops, p) => {
+    let i = 0;
+    while (i < stops.length - 2 && p >= stops[i + 1][0]) i++;
+    const fw = stage.clientWidth, fh = stage.clientHeight, k = fw / W;
+    const least = Math.max(1, fh / (H * k));
+    const view = ([, x, y, w, h]) => [Math.max(least, Math.min(fw / (w * k), fh / (h * k))), x + w / 2, y + h / 2];
+    const a = view(stops[i]), b = view(stops[i + 1]), t = ease(span(p, stops[i][0], stops[i + 1][0]));
+    const s = a[0] * (b[0] / a[0]) ** t;
+    const x = clamp(fw / 2 - mix(a[1], b[1], t) * k * s, fw - fw * s, 0);
+    const y = clamp(fh / 2 - mix(a[2], b[2], t) * k * s, fh - H * k * s, 0);
+    world.style.transform = `translate(${x}px,${y}px) scale(${s})`;
+  };
+  const narrow = matchMedia("(max-width: 600px)");
+  const demos = [];
+
+  // 1. The timeline of a scene, dragged from its start to its end.
+  {
+    const track = $("#hero-demo"), pin = track.firstElementChild, stage = track.querySelector(".stage"), world = stage.firstElementChild;
+    const line = world.querySelector(".head-line");
+    const screens = strip(world, "scene-screens", [0, 262, 1300, 364], 12);
+    const text = strip(world, "scene-text", [1302, 46, 298, 796], 12);
+    const clock = el("clock", world), lanes = $("#lanes b");
+    demos.push({ track, pin, stage, length: 1.3, draw(p, before) {
+      const min = p * 11.95, at = Math.floor(min), sec = Math.floor(min * 60);
+      lanes.style.left = mix(50, 6, clamp(-before * 1.6)) + p * 46 + "%";
+      screens.show(at); text.show(at);
+      line.style.left = (71 + min * 127) / W * 100 + "%";
+      clock.textContent = `09:${21 + at}:${String(sec % 60).padStart(2, "0")}`;
+      camera(stage, world, narrow.matches ? [[0, 0, 0, 900, H], [.25, 0, 0, 900, H], [.6, 420, 0, 900, H], [1, 700, 0, 900, H]] : [[0, 0, 0, W, H], [1, 0, 0, W, H]], p);
+    }, size() { clock.style.fontSize = stage.clientWidth / W * 12.8 + "px"; } });
+  }
+
+  // 2. From the days to one sentence, and back to the whole desk.
+  {
+    const track = $("#search-demo"), pin = track.firstElementChild, list = pin.querySelector("ol"), steps = [...list.children];
+    const bars = document.createElement("div"); bars.className = "bars"; bars.setAttribute("aria-hidden", "true");
+    steps.forEach(() => bars.append(document.createElement("i"))); pin.prepend(bars);
+    const stage = document.createElement("div"); stage.className = "frame stage"; pin.append(stage);
+    const world = document.createElement("div"); world.className = "world"; world.style.aspectRatio = "16 / 10"; stage.append(world);
+    const [home, found, one, desk] = steps.map(li => {
+      const layer = el("layer", world), old = li.querySelector(".frame");
+      layer.append(...old.firstElementChild.children); old.remove();
+      // Lazy pictures would come in the middle of the animation.
+      layer.querySelector("img").loading = "eager";
+      return layer;
+    });
+    const cards = [];
+    [5, 4, 4, 2].forEach((n, row) => { for (let i = 0; i < n; i++) cards.unshift(el("card", home, [7, 113 + row * 240, 252, 192].map((v, j) => j ? v : v + i * 262))); });
+    const typed = strip(home, "typing", [588, 6, 424, 30], 17);
+    const plain = [[550, 132, 50, 4], [290, 160, 34, 62], [550, 248, 32, 104]].map(([x, y, h, from]) => {
+      const s = strip(one, "unmarked", [x, y, 710, h], 1);
+      s.cut.firstChild.style.transform = `translateY(${-from / 140 * 100}%)`;
+      // The second one is short, and must not reach the title beside it.
+      if (x === 290) s.cut.style.clipPath = "inset(0 70% 0 0)";
+      return s.cut;
+    });
+    const mouse = el("mouse", world);
+    const deskImg = desk.querySelector("img"), deskLine = desk.querySelector(".head-line");
+    deskImg.style.transformOrigin = "0 0";
+    const cuts = [0, .2, .5, .75, 1];
+    const wide = [[0, 0, 0, W, H], [.2, 0, 0, W, H], [.27, 480, 0, 640, 400], [.38, 480, 0, 640, 400], [.44, 0, 0, 1060, 660], [.5, 0, 0, 1060, 660], [.57, 0, 0, W, H], [.6, 0, 0, W, H], [.65, 270, 90, 1010, 630], [.74, 270, 90, 1010, 630], [.8, 0, 0, W, H], [1, 0, 0, W, H]];
+    const tall = [[0, 0, 0, 900, H], [.2, 0, 0, 900, H], [.27, 560, 0, 420, 440], [.38, 560, 0, 420, 440], [.44, 0, 0, 540, 560], [.5, 0, 0, 540, 560], [.57, 0, 0, 900, H], [.6, 0, 0, 900, H], [.65, 530, 100, 740, 760], [.74, 530, 100, 740, 760], [.8, 0, 0, 900, H], [.87, 0, 0, 900, H], [1, 700, 0, 900, H]];
+    demos.push({ track, pin, stage, length: 3.8, draw(p, before) {
+      const q = clamp((before + .5) / .5) * .6 + span(p, 0, .13) * .4;
+      cards.forEach((c, i) => c.style.opacity = 1 - span(q * (cards.length + 1), i, i + 1.5));
+      const letters = Math.floor(span(p, .27, .38) * 17.99);
+      typed.cut.style.opacity = letters ? 1 : 0;
+      typed.show(Math.max(0, letters - 1));
+      found.style.opacity = span(p, .39, .42);
+      const go = ease(span(p, .43, .485)), click = span(p, .485, .505);
+      mouse.style.left = mix(700, 150, go) / W * 100 + "%";
+      mouse.style.top = mix(420, 150, go) / H * 100 + "%";
+      mouse.style.opacity = span(p, .43, .445) * (1 - span(p, .505, .52));
+      mouse.style.transform = `scale(${1 - .45 * Math.sin(click * Math.PI)})`;
+      // The screen alone grows out of the card that was clicked.
+      const g = ease(span(p, .5, .57)), s = mix(250 / 1300, 1, g);
+      one.style.opacity = span(p, .5, .515);
+      one.style.transformOrigin = "0 0";
+      one.style.transform = `translate(${mix(8, 0, g) / W * 100}%,${mix(76 - 78 * 250 / 1300, 0, g) / H * 100}%) scale(${s})`;
+      one.style.clipPath = g < 1 ? `inset(${7.8 * (1 - g)}% ${18.75 * (1 - g)}% ${19 * (1 - g)}% 0)` : "";
+      plain.forEach((n, i) => n.style.opacity = 1 - span(p, .64 + i * .02, .665 + i * .02));
+      // Then the other screen comes in beside it, inside the part that shows the screens.
+      const d = ease(span(p, .77, .86)), z = mix(1300 / 636, 1, d);
+      desk.style.opacity = span(p, .745, .77);
+      desk.style.clipPath = d < 1 ? "inset(4.5% 18.75% 15.7% 0)" : "";
+      deskImg.style.transform = `translate(${mix(-12 * 1300 / 636, 0, d) / W * 100}%,${mix(78 - 265 * 1300 / 636, 0, d) / H * 100}%) scale(${z})`;
+      deskLine.style.opacity = d < 1 ? 0 : 1;
+      steps.forEach((li, i) => {
+        li.classList.toggle("on", p >= cuts[i] && (p < cuts[i + 1] || i === 3));
+        bars.children[i].style.setProperty("--f", span(p, cuts[i], cuts[i + 1]) * 100 + "%");
+      });
+      camera(stage, world, narrow.matches ? tall : wide, p);
+    } });
+  }
+
+  // 3. Smaller ones, which play while they cross the window.
+  const passing = [];
+  {
+    const box = $("#keep-demo"), img = box.firstElementChild;
+    box.style.position = "relative";
+    const values = strip(box, "keep-values", [0, 0, W, H], 8);
+    values.cut.style.cssText = `left:${100 / 6.14}%;top:${46 / 3.96}%;width:${300 / 6.14}%;height:${176 / 3.96}%`;
+    passing.push({ node: box, draw: p => values.show(7 - Math.floor(p * 7.99)) });
+    document.querySelectorAll(".flow").forEach(flow => passing.push({ node: flow, draw(p) {
+      [...flow.children].forEach((n, i, l) => n.classList.toggle("on", p * (l.length + .5) > i + .5));
+    } }));
+    document.querySelectorAll("pre").forEach(pre => {
+      const parts = [], walk = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+      while (walk.nextNode()) parts.push(walk.currentNode);
+      let total = 0;
+      const texts = parts.map(node => {
+        const rest = document.createElement("span"), text = node.data, from = total;
+        rest.className = "untyped"; node.after(rest); total += text.length;
+        return { node, rest, text, from };
+      });
+      let last = -1;
+      passing.push({ node: pre, draw(p) {
+        const n = Math.round(p * total);
+        if (n === last) return;
+        last = n;
+        for (const t of texts) {
+          const cut = clamp(n - t.from, 0, t.text.length);
+          if (t.node.data.length === cut && t.rest.textContent.length === t.text.length - cut) continue;
+          t.node.data = t.text.slice(0, cut); t.rest.textContent = t.text.slice(cut);
+        }
+      } });
+    });
+  }
+
+  let vh = 0;
+  const layout = () => {
+    vh = innerHeight;
+    for (const d of demos) {
+      // The largest picture that fits under the bar, with what is around it.
+      d.stage.style.setProperty("--fit", "100%");
+      const around = d.pin.offsetHeight - d.stage.offsetHeight, room = vh - 62 - 32 - around;
+      d.stage.style.setProperty("--fit", Math.max(280, room * d.stage.offsetWidth / d.stage.offsetHeight) + "px");
+      const h = d.pin.offsetHeight;
+      d.top = Math.max(70, 62 + (vh - 62 - h) / 2);
+      d.pin.style.setProperty("--top", d.top + "px");
+      d.run = d.length * Math.min(vh, 1000);
+      d.track.style.height = h + d.run + "px";
+      d.size?.();
+    }
+    const end = root.scrollHeight - vh;
+    for (const d of passing) {
+      const r = d.node.getBoundingClientRect(), top = r.top + scrollY;
+      // Done by the time it is well in view, also at the end of the page.
+      d.to = Math.min(end, top + r.height / 2 - vh * .5);
+      d.from = Math.min(top - vh * .88, d.to - 200);
+    }
+    wake();
+  };
+  let frame = 0, then = 0;
+  const step = now => {
+    const soft = 1 - Math.exp(-Math.min(now - then, 50) / 90);
+    then = now;
+    let moving = false;
+    const follow = (d, goal) => {
+      if (d.p === goal) return false;
+      d.p = d.p === undefined || Math.abs(goal - d.p) < .0004 ? goal : mix(d.p, goal, soft);
+      moving ||= d.p !== goal;
+      return true;
+    };
+    for (const d of demos) {
+      const gone = d.top - d.track.getBoundingClientRect().top;
+      const before = clamp(gone / vh, -1, 0);
+      if (follow(d, clamp(gone / d.run)) || before !== d.before || d.dirty) d.draw(d.p, d.before = before);
+      d.dirty = false;
+    }
+    for (const d of passing) if (follow(d, span(scrollY, d.from, d.to))) d.draw(d.p);
+    frame = moving ? requestAnimationFrame(step) : 0;
+  };
+  const wake = () => { if (!frame) { then = performance.now(); frame = requestAnimationFrame(step); } };
+  const relayout = () => { demos.forEach(d => d.dirty = true); layout(); };
+  let width = innerWidth;
+  addEventListener("scroll", wake, { passive: true });
+  // On phones the height changes while scrolling, as the address bar hides.
+  addEventListener("resize", () => { if (innerWidth !== width || Math.abs(innerHeight - vh) > 140) { width = innerWidth; relayout(); } });
+  addEventListener("load", relayout);
+  document.fonts?.ready.then(relayout);
+  relayout();
 })();
 </script>
 </body>
