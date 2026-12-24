@@ -201,11 +201,12 @@ mod trained {
         model
     }
 
-    fn model_text() -> [&'static str; 9] {
+    fn model_text() -> [&'static str; 10] {
         [
             include_str!("../../../DESIGN.md"),
             include_str!("../../core/src/manifest.rs"),
             include_str!("../../../README.md"),
+            include_str!("../../../docs/MANUAL.md"),
             include_str!("../../core/src/store.rs"),
             include_str!("../../app/src/settings.rs"),
             include_str!("../../app/src/scene.rs"),
