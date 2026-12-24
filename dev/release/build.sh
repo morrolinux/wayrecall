@@ -11,7 +11,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
 max_glibc=2.39
-version=${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
+version=${VERSION:-$(sed -n '/^\[workspace\.package\]/,/^\[workspace\]/ s/^version = "\(.*\)"/\1/p' Cargo.toml)}
 arch=$(uname -m)
 name=wayrecall-$version-linux-$arch
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target/dist}

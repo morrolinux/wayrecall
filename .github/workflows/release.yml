@@ -1,7 +1,8 @@
 name: release
 
 # A tag v* builds the tarball and publishes it as a GitHub release; a manual
-# run only builds it, as an artifact of the run.
+# run only builds it, as an artifact of the run. The tag comes from
+# dev/release/release.sh.
 on:
   push:
     tags: ["v*"]
@@ -11,18 +12,34 @@ permissions:
   contents: read
 
 jobs:
+  # A release whose programs say another version would be a lie: checked
+  # before the long build.
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[workspace\]/ s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version (use dev/release/release.sh)"
+            exit 1
+          fi
+
   build:
+    needs: version
     runs-on: ubuntu-24.04
     # Built in the container, not on the runner, so that glibc is the one
     # dev/release/build.sh checks against and no runner extras leak in.
     container: ubuntu:24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build dependencies
         run: bash dev/release/deps.sh && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -34,11 +51,12 @@ jobs:
       - name: Test and build tarball
         env:
           TEST: "1"
-        run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then export VERSION="${GITHUB_REF_NAME#v}"; fi
-          bash dev/release/build.sh
+        run: bash dev/release/build.sh
 
-      - uses: actions/upload-artifact@v4
+      - name: Install it and start it
+        run: bash dev/release/smoke.sh dist/wayrecall-*.tar.gz
+
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: |
@@ -55,9 +73,16 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      # The whole history, for the notes.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
         with:
           name: dist
+          path: dist
+      - name: Checksum
+        run: cd dist && sha256sum -c ./*.sha256
       # Signed proof that the tarball comes from this commit and workflow:
       #   gh attestation verify FILE --repo OWNER/REPO
       # GitHub offers it to private repositories only on some plans.
@@ -65,11 +90,14 @@ jobs:
         if: ${{ !github.event.repository.private }}
         uses: actions/attest@v4
         with:
-          subject-path: wayrecall-*.tar.gz
+          subject-path: dist/wayrecall-*.tar.gz
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" --generate-notes --draft \
-            wayrecall-*.tar.gz wayrecall-*.tar.gz.sha256
+          dev/release/notes.sh "$GITHUB_REF_NAME" > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+          kind=(); case $GITHUB_REF_NAME in *-*) kind=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md "${kind[@]}" \
+            dist/wayrecall-*.tar.gz dist/wayrecall-*.tar.gz.sha256

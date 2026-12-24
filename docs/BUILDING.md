@@ -30,7 +30,16 @@ podman build -t wayrecall-release dev/release
 IMAGE=wayrecall-release dev/run dev/release/build.sh
 ```
 
-The `release` workflow does the same on every `v*` tag, and attests the result.
+## Releases
+
+```
+dev/release/release.sh 0.3.0      # on main: sets the version, commits, tags
+git push origin main v0.3.0
+```
+
+From the tag, `.github/workflows/release.yml` builds and tests the tarball on Ubuntu 24.04, installs it to see that it starts, attests that it comes from that commit, and publishes the release. The notes are the commits since the release before; `gh release edit` changes them. A version such as `0.3.0-rc1` is published as a pre-release. The workflow refuses a tag that does not match the version in `Cargo.toml`.
+
+Run by hand from the Actions tab, it only builds, and leaves the tarball as an artifact of the run.
 
 ## What has been tested
 

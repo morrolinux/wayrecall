@@ -1,6 +1,6 @@
 [package]
 name = "wayrecall"
-version = "0.2.0"
+version.workspace = true
 edition = "2021"
 publish = false
 license = "GPL-3.0-or-later"
@@ -36,6 +36,10 @@ zeroize = "1"
 zbus = { version = "6", default-features = false, features = ["tokio", "service", "proxy"] }
 # Only to download the speech model, when asked to.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+# The one version of all the crates; dev/release/release.sh changes it.
+[workspace.package]
+version = "0.2.0"
 
 [workspace]
 members = ["crates/core", "crates/storage", "crates/ocr", "crates/index", "crates/onnx", "crates/audio", "crates/speech", "crates/view", "crates/app", "crates/video", "crates/redact", "crates/fido"]

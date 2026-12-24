@@ -15,9 +15,10 @@ sed "s|^Exec=wayrecall-app|Exec=\"$bindir/wayrecall-app\"|" "$here/$desktop" > "
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$appdir" || true
 
 echo "installed in $bindir"
-# Only a service that runs the program just installed is restarted.
+# Only a service that runs the program just installed is restarted. Without
+# systemd, or a session of it, there is none.
 running=$(systemctl --user show -P ExecStart wayrecall.service 2>/dev/null |
-  sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -1)
+  sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -1) || true
 if [[ -n $running && $(realpath -m "$running") == $(realpath -m "$bindir/wayrecall") ]]; then
   systemctl --user restart wayrecall.service
   echo "the recording service was restarted on the new version"
