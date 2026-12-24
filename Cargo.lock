@@ -5296,7 +5296,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -5330,7 +5330,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -5359,7 +5359,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ogg",
@@ -5368,7 +5368,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "age",
  "anyhow",
@@ -5389,7 +5389,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-fido"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
@@ -5400,7 +5400,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-index"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -5411,7 +5411,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-ocr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "image",
@@ -5420,7 +5420,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-onnx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ort",
@@ -5428,7 +5428,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-redact"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "regex",
  "tempfile",
@@ -5437,7 +5437,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-speech"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "sha2 0.11.3",
@@ -5447,7 +5447,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hmac 0.13.0",
@@ -5459,7 +5459,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-video"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -5470,7 +5470,7 @@ dependencies = [
 
 [[package]]
 name = "wayrecall-view"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "tempfile",
